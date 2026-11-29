@@ -49,7 +49,7 @@ jobs:
         env:
           PUPPETEER_SKIP_DOWNLOAD: 'true'
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
-        run: npm ci --omit=optional --ignore-scripts
+        run: npm ci --include=optional --ignore-scripts
 
       - name: Install node-pty prebuilt binaries
         working-directory: node_modules/node-pty
