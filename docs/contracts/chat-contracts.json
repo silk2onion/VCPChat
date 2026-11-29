@@ -465,17 +465,29 @@
     "owner": "modules/ipc/musicHandlers.js",
     "status": "reviewed",
     "dynamic": true,
-    "review": "sendToRequester forwards fixed music/playback notifications to the captured requesting sender only; the helper is not an arbitrary renderer-channel API.",
+    "review": "The main process sends playback events to the target music window or requesting sender and listens for the four window visibility transitions.",
     "dynamicSites": [
       {
         "file": "modules/ipc/musicHandlers.js",
-        "line": 751,
+        "line": 414,
         "kind": "event-send",
         "match": "event.sender.send(channel"
+      },
+      {
+        "file": "modules/ipc/musicHandlers.js",
+        "line": 41,
+        "kind": "event-send",
+        "match": "win.webContents.send(channel"
+      },
+      {
+        "file": "modules/ipc/musicHandlers.js",
+        "line": 256,
+        "kind": "event-listener",
+        "match": "musicWindow.on(eventName"
       }
     ],
     "evidence": [
-      "Source review at integration base 8eb9593a; exact operation matches below; new or changed dynamic sites still fail the contract gate."
+      "tests/music-window-visibility.test.cjs"
     ]
   },
   {
@@ -626,19 +638,19 @@
     "dynamicSites": [
       {
         "file": "modules/messageRenderer.js",
-        "line": 698,
+        "line": 762,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/messageRenderer.js",
-        "line": 2790,
+        "line": 2277,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/messageRenderer.js",
-        "line": 3546,
+        "line": 3058,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -739,19 +751,19 @@
     "dynamicSites": [
       {
         "file": "modules/settingsManager.js",
-        "line": 805,
+        "line": 791,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/settingsManager.js",
-        "line": 2321,
+        "line": 2345,
         "kind": "custom-event-listener",
         "match": "element.addEventListener(eventName"
       },
       {
         "file": "modules/settingsManager.js",
-        "line": 2350,
+        "line": 2375,
         "kind": "custom-event-listener",
         "match": "systemPromptContainer.addEventListener(eventName"
       }
@@ -770,13 +782,13 @@
     "dynamicSites": [
       {
         "file": "modules/topicListManager.js",
-        "line": 39,
+        "line": 60,
         "kind": "custom-event-listener",
         "match": "target?.addEventListener?.(type"
       },
       {
         "file": "modules/topicListManager.js",
-        "line": 44,
+        "line": 65,
         "kind": "custom-event-listener",
         "match": "target?.addEventListener?.(type"
       }
@@ -940,7 +952,7 @@
     "dynamicSites": [
       {
         "file": "modules/ui-system/conversation-turn-navigator.js",
-        "line": 568,
+        "line": 565,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -1054,7 +1066,7 @@
     "dynamicSites": [
       {
         "file": "modules/ui-system/next-shell/launchpad-icons.js",
-        "line": 52,
+        "line": 53,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -1117,13 +1129,13 @@
     "dynamicSites": [
       {
         "file": "modules/ui-system/settings-bridge.js",
-        "line": 491,
+        "line": 495,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       },
       {
         "file": "modules/ui-system/settings-bridge.js",
-        "line": 783,
+        "line": 787,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -1229,7 +1241,7 @@
     "dynamicSites": [
       {
         "file": "modules/ui-system/typed-field-owners.js",
-        "line": 462,
+        "line": 470,
         "kind": "custom-event-listener",
         "match": "form.addEventListener(type"
       }
@@ -1469,7 +1481,7 @@
     "dynamicSites": [
       {
         "file": "modules/notificationRenderer.js",
-        "line": 1282,
+        "line": 1494,
         "kind": "custom-event-listener",
         "match": "target.addEventListener(type"
       }
@@ -1494,7 +1506,7 @@
       },
       {
         "file": "modules/ipc/gameHandlers.js",
-        "line": 261,
+        "line": 262,
         "kind": "event-listener",
         "match": "ipcMain.handle(channel"
       }
@@ -1532,6 +1544,113 @@
     ],
     "evidence": [
       "Source review of existing upstream main 38b3c883 and petContext.fromMain sender identity check; exact operations only, with no event wildcard."
+    ]
+  },
+  {
+    "id": "source.dynamic.vcpdistributedserver.plugin.macpowershell.gui.preload",
+    "kind": "source-review",
+    "owner": "VCPDistributedServer/Plugin/MacPowerShell/gui/preload.js",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "The macOS console preload forwards renderer-supplied on/send names and returns an unsubscribe callback; invoke is restricted to macpowershell-read-from-clipboard.",
+    "dynamicSites": [
+      {
+        "file": "VCPDistributedServer/Plugin/MacPowerShell/gui/preload.js",
+        "line": 18,
+        "kind": "event-listener",
+        "match": "ipcRenderer.on(channel"
+      },
+      {
+        "file": "VCPDistributedServer/Plugin/MacPowerShell/gui/preload.js",
+        "line": 32,
+        "kind": "event-send",
+        "match": "ipcRenderer.send(channel"
+      },
+      {
+        "file": "VCPDistributedServer/Plugin/MacPowerShell/gui/preload.js",
+        "line": 44,
+        "kind": "event-send",
+        "match": "ipcRenderer.invoke(channel"
+      }
+    ],
+    "evidence": [
+      "VCPDistributedServer/Plugin/MacPowerShell/gui/preload.js"
+    ]
+  },
+  {
+    "id": "source.dynamic.modules.ipc.mijiahandlers",
+    "kind": "source-review",
+    "owner": "modules/ipc/mijiaHandlers.js",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "The local app registers literal mijia commands through one wrapper. It checks the sender before dispatching the bound callback.",
+    "dynamicSites": [
+      {
+        "file": "modules/ipc/mijiaHandlers.js",
+        "line": 168,
+        "kind": "event-listener",
+        "match": "ipcMain.handle(channel"
+      }
+    ],
+    "evidence": [
+      "tests/mijia-local-app.test.js"
+    ]
+  },
+  {
+    "id": "source.dynamic.modules.ipc.musicdesktoplyrics",
+    "kind": "source-review",
+    "owner": "modules/ipc/musicDesktopLyrics.js",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "The lyrics controller sends its named updates to the live lyrics window; the destination is captured by the main process.",
+    "dynamicSites": [
+      {
+        "file": "modules/ipc/musicDesktopLyrics.js",
+        "line": 103,
+        "kind": "event-send",
+        "match": "win.webContents.send(channel"
+      }
+    ],
+    "evidence": [
+      "tests/music-desktop-lyrics.test.js"
+    ]
+  },
+  {
+    "id": "source.dynamic.modules.renderer.animationmountcontroller",
+    "kind": "source-review",
+    "owner": "modules/renderer/animationMountController.js",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "The mount controller wraps DOM event listeners and owns their removal; callbacks are scoped to the current mount.",
+    "dynamicSites": [
+      {
+        "file": "modules/renderer/animationMountController.js",
+        "line": 109,
+        "kind": "custom-event-listener",
+        "match": "target.addEventListener(type"
+      }
+    ],
+    "evidence": [
+      "tests/animation-mount-lifecycle.test.mjs"
+    ]
+  },
+  {
+    "id": "source.dynamic.modules.services.topicmessageadmissionhost",
+    "kind": "source-review",
+    "owner": "modules/services/topicMessageAdmissionHost.js",
+    "status": "reviewed",
+    "dynamic": true,
+    "review": "The admission host binds its fixed set of IPC channels through the sender-checked registration helper.",
+    "dynamicSites": [
+      {
+        "file": "modules/services/topicMessageAdmissionHost.js",
+        "line": 84,
+        "kind": "event-listener",
+        "match": "ipcMain.handle(channel"
+      }
+    ],
+    "evidence": [
+      "tests/topic-message-admission-host.test.cjs"
     ]
   }
 ]
