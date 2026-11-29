@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { DatabaseSync } = require('node:sqlite');
+const { gunzipSync } = require('node:zlib');
 const forge = require('../VCPDistributedServer/Plugin/ProjectForge/ProjectForgeService');
 
 async function fixture(t, { absent = false, undoCreation = false } = {}) {
@@ -13,16 +15,17 @@ async function fixture(t, { absent = false, undoCreation = false } = {}) {
     fs.mkdirSync(a); fs.mkdirSync(b);
     const sentinel = path.join(b, 'untouched.txt');
     fs.writeFileSync(sentinel, 'other workspace\n');
-    forge.initialize({ dbPath: path.join(root, 'pf.db'), config: { AST_INDEX_ENABLED: false },
+    const dbPath = path.join(root, 'pf.db');
+    const start = () => forge.initialize({ dbPath, config: { AST_INDEX_ENABLED: false },
         services: { workspaceService: { list: () => [
             { id: 'a', alias: 'a', path: a, enabled: true },
             { id: 'b', alias: 'b', path: b, enabled: true },
         ] } }, logger: { log() {}, warn() {} },
-        trash: async file => fs.promises.rename(file, path.join(root, 'trashed.txt')),
     });
-    let restorePermissions = () => {};
+    start();
+    let db;
     t.after(async () => {
-        restorePermissions();
+        db?.close();
         await forge.cleanup();
         const resolved = path.resolve(root);
         assert.equal(path.dirname(resolved), path.resolve(os.tmpdir()));
@@ -39,75 +42,93 @@ async function fixture(t, { absent = false, undoCreation = false } = {}) {
     else fs.writeFileSync(file, original);
     const request = { projectId, nodeId, mode: 'before', signature: 'private user' };
     const plan = await forge.gui.revertFileChange({ ...request, dryRun: true });
-    const store = forge._test.getRuntime().store;
-    const before = forge.gui.getProject(projectId).timeline.map(batch => batch.id);
-    store.db.exec("CREATE TRIGGER reject_rollback_node BEFORE INSERT ON nodes WHEN NEW.op = 'rollback' BEGIN SELECT RAISE(ABORT, 'record failure'); END;");
+    db = new DatabaseSync(dbPath);
     const attempt = () => forge.gui.revertFileChange({ ...request, force: true, expectedHash: plan.expectedHash });
-    const assertUntouchedRecords = () => {
-        assert.deepEqual(forge.gui.getProject(projectId).timeline.map(batch => batch.id), before);
-        assert.equal(fs.readFileSync(sentinel, 'utf8'), 'other workspace\n');
-    };
-    return { root, file, original, absent, plan, request, store, attempt, assertUntouchedRecords,
-        setRestorePermissions(fn) { restorePermissions = fn; } };
+    const restart = async () => { await forge.cleanup(); start(); await forge.gui.getProject(projectId); };
+    const failRecord = () => db.exec("CREATE TRIGGER reject_history BEFORE INSERT ON nodes WHEN NEW.op='rollback' BEGIN SELECT RAISE(ABORT, 'history write failed'); END");
+    const permitRecord = () => db.exec('DROP TRIGGER reject_history');
+    const rollbackCount = () => db.prepare("SELECT count(*) AS n FROM nodes WHERE project_id=? AND op='rollback'").get(projectId).n;
+    const journal = () => db.prepare(`
+        SELECT p.operation_id, p.state, c.state AS change_state, b.data AS before_image
+          FROM file_commit_plans p JOIN file_commit_changes c USING(operation_id)
+          LEFT JOIN blobs b ON b.hash=c.before_hash
+         WHERE p.project_id=? AND c.op='rollback'`).all(projectId);
+    const read = () => fs.existsSync(file) ? fs.readFileSync(file) : null;
+    const assertOtherWorkspace = () => assert.equal(fs.readFileSync(sentinel, 'utf8'), 'other workspace\n');
+    return { file, db, attempt, restart, failRecord, permitRecord, rollbackCount, journal, read, assertOtherWorkspace };
 }
 
 for (const [label, options] of [
-    ['existing file', {}], ['absent file', { absent: true }], ['trashed file', { undoCreation: true }],
+    ['existing file', {}], ['previously absent file', { absent: true }], ['removed file', { undoCreation: true }],
 ]) {
-    test(`side revert compensates a real SQLite node failure (${label})`, async t => {
-        const f = await fixture(t, options);
-        await assert.rejects(f.attempt(), /原文件已恢复.*record failure/);
-        if (f.absent) assert.equal(fs.existsSync(f.file), false);
-        else assert.deepEqual(fs.readFileSync(f.file), f.original);
-        f.assertUntouchedRecords();
-        const recoveryDir = path.join(f.root, 'recovery');
-        assert.deepEqual(fs.existsSync(recoveryDir) ? fs.readdirSync(recoveryDir) : [], []);
-        f.store.db.exec('DROP TRIGGER reject_rollback_node');
-        const result = await f.attempt();
-        assert.equal(result.status, 'ok');
-        if (options.undoCreation) assert.equal(fs.existsSync(f.file), false);
-        else assert.equal(fs.readFileSync(f.file, 'utf8'), 'v1\n');
+    test(`a side revert resumes exactly once after a failed SQLite history write (${label})`, async t => {
+        const f = await fixture(t, options), before = f.read();
+        const target = options.undoCreation ? null : Buffer.from('v1\n');
+        f.failRecord();
+        await assert.rejects(f.attempt(), /history write failed/);
+        assert.deepEqual(f.read(), target);
+        assert.equal(f.rollbackCount(), 0);
+        const [pending] = f.journal();
+        assert.equal(pending.state, 'prepared');
+        assert.equal(pending.change_state, 'applied');
+        assert.deepEqual(pending.before_image === null ? null : gunzipSync(pending.before_image), before);
+        f.permitRecord();
+        for (let start = 0; start < 2; start++) {
+            await f.restart();
+            assert.equal(f.rollbackCount(), 1);
+            const rows = f.journal();
+            assert.equal(rows.length, 1);
+            assert.equal(rows[0].operation_id, pending.operation_id);
+            assert.equal(rows[0].state, 'committed');
+            assert.deepEqual(rows[0].before_image === null ? null : gunzipSync(rows[0].before_image), before);
+            assert.deepEqual(f.read(), target);
+            f.assertOtherWorkspace();
+        }
     });
 }
 
-test('an unavailable recovery directory prevents the live revert', async t => {
-    const f = await fixture(t);
-    fs.writeFileSync(path.join(f.root, 'recovery'), 'not a directory');
-    await assert.rejects(f.attempt(), /EEXIST|ENOTDIR/);
-    assert.deepEqual(fs.readFileSync(f.file), f.original);
-    f.assertUntouchedRecords();
+test('failure to write the recovery journal prevents the file change', async t => {
+    const f = await fixture(t), before = f.read();
+    f.db.exec("CREATE TRIGGER reject_plan BEFORE INSERT ON file_commit_plans BEGIN SELECT RAISE(ABORT, 'journal unavailable'); END");
+    await assert.rejects(f.attempt(), /journal unavailable/);
+    assert.deepEqual(f.read(), before);
+    assert.deepEqual(f.journal(), []);
+    assert.equal(f.rollbackCount(), 0);
+    f.assertOtherWorkspace();
 });
 
-test('a real denied file write preserves the original and permits a later retry', async t => {
-    const f = await fixture(t);
-    fs.chmodSync(f.file, 0o444);
-    f.setRestorePermissions(() => fs.chmodSync(f.file, 0o666));
-    await assert.rejects(f.attempt(), /原文件已恢复.*EACCES|原文件已恢复.*EPERM/);
-    assert.deepEqual(fs.readFileSync(f.file), f.original);
-    f.assertUntouchedRecords();
-    fs.chmodSync(f.file, 0o666);
-    f.store.db.exec('DROP TRIGGER reject_rollback_node');
+test('denied atomic replacement preserves the file and permits a later retry', async t => {
+    const f = await fixture(t), before = f.read();
+    const dir = path.dirname(f.file), mode = fs.statSync(dir).mode & 0o777;
+    fs.chmodSync(dir, 0o555);
+    try {
+        await assert.rejects(f.attempt(), /permission denied|operation not permitted|EACCES|EPERM/i);
+        assert.deepEqual(f.read(), before);
+        assert.equal(f.rollbackCount(), 0);
+    } finally {
+        fs.chmodSync(dir, mode);
+    }
     assert.equal((await f.attempt()).status, 'ok');
-    assert.equal(fs.readFileSync(f.file, 'utf8'), 'v1\n');
+    assert.deepEqual(f.read(), Buffer.from('v1\n'));
+    assert.equal(f.rollbackCount(), 1);
+    f.assertOtherWorkspace();
 });
 
-test('failed compensation retains the exact before image and names its usable path', async t => {
-    const f = await fixture(t);
-    const transaction = f.store.transaction.bind(f.store);
-    f.store.transaction = callback => {
-        try { return transaction(callback); }
-        catch (error) { fs.chmodSync(f.file, 0o444); throw error; }
-    };
-    f.setRestorePermissions(() => fs.chmodSync(f.file, 0o666));
-    let error;
-    try { await f.attempt(); } catch (caught) { error = caught; }
-    assert.match(error?.message, /自动恢复失败.*原文件副本保留在/);
-    const recovery = path.join(f.root, 'recovery');
-    const files = fs.readdirSync(recovery);
-    assert.equal(files.length, 1);
-    const backup = path.join(recovery, files[0]);
-    assert.ok(error.message.includes(backup));
-    assert.deepEqual(fs.readFileSync(backup), f.original);
-    assert.equal(fs.readFileSync(f.file, 'utf8'), 'v1\n');
-    f.assertUntouchedRecords();
+test('recovery preserves a newer external edit and keeps the exact original bytes', async t => {
+    const f = await fixture(t), before = f.read();
+    f.failRecord();
+    await assert.rejects(f.attempt(), /history write failed/);
+    f.permitRecord();
+    const external = Buffer.from('new external content\r\n');
+    fs.writeFileSync(f.file, external);
+    await assert.rejects(f.restart());
+    assert.deepEqual(f.read(), external);
+    const [row] = f.journal();
+    assert.equal(row.state, 'conflict');
+    assert.deepEqual(gunzipSync(row.before_image), before);
+    assert.equal(f.rollbackCount(), 0);
+    await f.restart();
+    assert.deepEqual(f.read(), external);
+    assert.equal(f.rollbackCount(), 0);
+    f.assertOtherWorkspace();
 });
