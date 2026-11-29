@@ -242,10 +242,13 @@ assert.match(read('modules/renderer/visibilityOptimizer.js'), /visibilityOwnerBy
     'the realm animation interceptor may route only through the exact message owner');
 assert.match(read('modules/renderer/visibilityOptimizer.js'), /scanTimers[\s\S]*unobserveMessage[\s\S]*scanTimer\.window\.clearTimeout\(scanTimer\.id\)/,
     'visibility teardown must cancel delayed per-message scans');
-assert.match(read('modules/renderer/animation.js'), /cleanupAnimationsInContent[\s\S]*renderer\.dispose\(\)/,
-    'animation cleanup must dispose Three.js renderers');
-assert.match(read('modules/renderer/animation.js'), /_vcpMutationObserver[\s\S]*disconnect/,
-    'Three.js DOM observers must disconnect with their owning renderer');
+const animationSource = read('modules/renderer/animation.js');
+assert.match(animationSource, /cleanupAnimationsInContent\(contentDiv\)[\s\S]*?mounts\.get\(contentDiv\)\?\.revoke\(\)/,
+    'animation cleanup revokes the owning mount');
+assert.match(animationSource, /controller\.own\(\(\) => \{\s*for \(const scene of scenes\)[\s\S]*?disposeScene\(scene\)[\s\S]*?scenes\.clear\(\);\s*try \{ renderer\.dispose\(\); \} finally/,
+    'revoking the mount disposes its Three.js renderer');
+assert.match(read('modules/renderer/animationMountController.js'), /const observer = new Constructor\(controller\.guard\(callback\)[\s\S]*?controller\.own\(\(\) => observer\.disconnect\(\)\)/,
+    'observers disconnect when the owning mount is revoked');
 assert.match(read('modules/renderer/contentProcessor.js'), /scheduleOwnedTimeout[\s\S]*clearOwnedTimeouts[\s\S]*cleanupPreviewsInContent/,
     'content processor delayed work must be owned by the message root and cleared on teardown');
 assert.match(read('modules/chat/chatOperation.js'), /cancelRequested[\s\S]*if \(cancelRequested\) return true/,
@@ -260,7 +263,7 @@ assert.match(read('modules/renderer/streamManager.js'), /createDesktopPushConsum
     'StreamManager may only consume Desktop push through its explicit owned capability');
 assert.doesNotMatch(read('modules/renderer/streamManager.js'), /persistProjectedStreamTerminal|finalizeStreamedMessage/,
     'StreamManager must not expose a second durable terminal facade');
-assert.match(read('modules/renderer/mainChatSurfaceAdapter.js'), /persistTerminal: projected => services\.historyPersistence\.commit/,
+assert.match(read('modules/renderer/mainChatSurfaceAdapter.js'), /async persistTerminal\(projected\)\s*\{\s*try\s*\{\s*return await services\.historyPersistence\.commit\(projected\)/,
     'MainChatSurfaceAdapter must own the production durable commit capability');
 assert.match(read('renderer.js'), /createChatHistoryPersistence\(chatRepository\)[\s\S]*historyPersistence,/,
     'the main renderer must compose the durable provider with its real repository');
@@ -297,8 +300,14 @@ assert.match(rendererStreamHandler, /mainChatEventBridge\?\.dispose/,
     'main VCP event subscription must be disposed with the main Surface');
 assert.doesNotMatch(rendererStreamHandler, /messageRenderer\.renderFullMessage\(/,
     'renderer must not retain a non-streaming terminal fallback');
-assert.doesNotMatch(rendererStreamHandler, /messageRenderer\.removeMessageById\(/,
-    'renderer must not retain a non-streaming removal fallback');
+// Admission may remove its own visible thinking placeholder. Incoming stream events
+// still belong exclusively to the event bridge / non-streaming consumer.
+assert.deepEqual([...rendererStreamHandler.matchAll(/messageRenderer\.removeMessageById\(([^)]*)\)/g)].map(call => call[1]),
+    ['placeholder.id, false'], 'only admission may remove its own transient placeholder directly');
+assert.match(rendererStreamHandler, /const removeThinking = async \(\) => \{\s*if \(placeholder && isVisible\(\)[\s\S]*?message\.id === placeholder\.id && message\.isThinking\)\)\s*\{\s*await messageRenderer\.removeMessageById\(placeholder\.id, false\)/,
+    'placeholder removal must be restricted to the visible, still-thinking admission');
+assert.doesNotMatch(read('modules/renderer/mainChatEventBridge.js'), /messageRenderer\.removeMessageById\(/,
+    'the stream event bridge must not implement a removal fallback');
 const compositionSource = read('modules/renderer/mainChatComposition.js');
 assert.match(compositionSource, /createMainChatSurfaceAdapter\(/,
     'main chat must be owned by a real MainChatSurfaceAdapter');

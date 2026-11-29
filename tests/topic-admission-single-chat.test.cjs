@@ -43,6 +43,7 @@ test('automatic invitation ends with user, does not mutate history, preserves le
     const args = calls[0][1];
     assert.equal(args[2].at(-1).role, 'user');
     assert.ok(JSON.stringify(args[2].at(-1).content).includes('请回应伙伴'));
+    assert.equal(args[6].humanSendId, undefined);
     assert.equal(args[6].admissionToken, 'lease-1');
     assert.equal(args[6].agentId, 'nova');
     assert.equal(args[6].topicId, 'topic_nova');
@@ -144,3 +145,9 @@ for (const streaming of [true, false]) {
         await operation.start();
     });
 }
+
+test('manual admission sends its original human event id to desktop transport', async () => {
+    const { operation, calls } = await fixture(true, { request: { automatic: false, messageId: 'human-event' } });
+    await operation.start();
+    assert.equal(calls[0][1][6].humanSendId, 'human-event');
+});

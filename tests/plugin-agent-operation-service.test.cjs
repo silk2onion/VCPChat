@@ -305,3 +305,32 @@ test('ownership status still locates a unique group topic despite an unrelated t
     assert.equal(result.is_owner, true);
     assert.equal(result.owner_type, 'group');
 });
+
+test('ContactUser probes the persisted topic receipt without creating or reviving topics', async t => {
+    const {service,agentId,agentConfigManager}=await fixture(t);
+    const args={command:'CreateTopic',maid:agentId,topic_name:'Hi',initial_message:'Hello',contact_delivery_id:'id-1'};
+    const first=await service.processTopicCommand(args,{requestId:'first'});
+    const read=await service.processTopicCommand({...args,contact_receipt_only:true},{requestId:'read'});
+    assert.equal(read.topic_id,first.topic_id);assert.equal(read.contact_delivery_id,'id-1');
+    const miss=await service.processTopicCommand({...args,contact_delivery_id:'missing',contact_receipt_only:true},{requestId:'miss'});
+    assert.equal(miss.topic_id,null);
+    const noAgent=await service.processTopicCommand({...args,maid:'no-such-agent'},{requestId:'missing-agent'});
+    assert.equal(noAgent.contact_unavailable,true);
+    const cfg=await agentConfigManager.readAgentConfig(agentId);assert.equal(cfg.topics.length,2);
+});
+
+test('共享副本追加不切换当前话题，RPC 重试不重复写入或提醒', async t => {
+    const { service, agentId, agentConfigManager, historyMutationQueue } = await fixture(t);
+    const seen=[];service.sharedUI=(kind,val)=>seen.push(kind);
+    const call=(command,args)=>service.processToolCall('TopicSponsor',{command,...args});
+    const a={maid:'小娜',topic_id:'shared_new',topic_name:'共享',message_id:'contact_shared_test',role:'assistant',message:'hi',created_at:1,delivery_id:'hb_one'};
+    const before=await service.findAgent(agentId);
+    await call('ApplySharedMessage',a);await call('ApplySharedMessage',a);
+    const after=await service.findAgent(agentId);
+    assert.equal(before.current_topic_id,after.current_topic_id);
+    assert.equal(after.topics.filter(t=>t.id===a.topic_id).length,1);
+    assert.equal((await historyMutationQueue.read({itemType:'agent',itemId:agentId,topicId:a.topic_id})).length,1);
+    assert.equal((await call('NotifySharedTopic',a)).notified,true);
+    assert.equal((await call('NotifySharedTopic',{...a,receipt_only:true})).notified,true);
+    await call('NotifySharedTopic',a);assert.equal(seen.filter(k=>k==='alert').length,1);
+});

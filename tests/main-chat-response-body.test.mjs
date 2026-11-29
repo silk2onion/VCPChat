@@ -26,6 +26,7 @@ function route(fetchResponse, { settings = null, abortSignal = AbortSignal, admi
         ['electron', { ipcMain: { handle: (name, fn) => handlers.set(name, fn), on() {} }, dialog: {}, BrowserWindow: {} }],
         ['fs-extra', { pathExists: async () => settings !== null, readJson: async () => settings }],
         ['path', require('node:path')], ['crypto', require('node:crypto')],
+        ['../services/contactDevice', require('../modules/services/contactDevice.js')],
         ['../services/senderTaskRegistry', require('../modules/services/senderTaskRegistry.js')],
         ['../services/toolLoopHandoff', require('../modules/services/toolLoopHandoff.js')],
         ['../contextSanitizer', require('../modules/contextSanitizer.js')],

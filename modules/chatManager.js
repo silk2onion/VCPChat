@@ -2268,7 +2268,7 @@ export const chatManager = (() => {
                 agentConfig,
                 history: historySnapshotForVCP,
                 messageId: thinkingMessage.id,
-                context: sendContext,
+                context: request?.checkpointMessageId ? sendContext : {...sendContext, humanSendId:userMessage.id,sharedConversation:{maid:agentConfig.name,topic:sendContext.topicId,title:agentConfig.topics?.find(t=>t.id===sendContext.topicId)?.name||sendContext.topicId,text:userMessage.content}},
                 currentUserMessageId: userMessage.id,
                 ...requestTextOptions,
                 buildMessageContent: buildDefaultMessageContent,

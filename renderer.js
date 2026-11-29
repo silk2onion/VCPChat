@@ -1313,6 +1313,65 @@ mainChatSettingsPresentationOwner.configureStartup({
             await chatManager.syncHistoryFromFile(scope.itemId, scope.itemType, scope.topicId, syncOptions);
         }
     };
+    // Live text is a view, never a second history row. Keep it while another topic is selected.
+    const liveReplies=new Map();
+    const liveTray=document.createElement('div');
+    chatInputCard.before(liveTray);
+    const displayLive=()=>{
+        const selected=currentSelectedItemRef.get(),topic=currentTopicIdRef.get();
+        for(const view of liveReplies.values()){
+            view.el.hidden=!(selected?.type==='agent' && (selected.id===view.scope.itemId || selected.name===view.scope.itemId) && topic===view.scope.topicId);
+        }
+    };
+    const stopLiveSelection=chatManager.onSelectionChange(displayLive);
+    const stopLiveIntent=chatManager.onSelectionIntent(displayLive);
+    const forgetLive=id=>{liveReplies.get(id)?.el.remove();liveReplies.delete(id);};
+    const stopSharedTopic = chatAPI.onSharedTopic?.(async ({kind,scope,title,body,id,offset,remaining,maid}) => {
+        if(kind==='removed'){
+            for(const [key,r] of liveReplies)if((r.scope.itemId===scope.itemId || r.scope.itemId===maid) && r.scope.topicId===scope.topicId)forgetLive(key);
+            for(const bar of document.querySelectorAll('.shared-topic-alert'))if(bar.dataset.topic===scope.topicId&&bar.dataset.agent===scope.itemId)bar.remove();
+            const item=currentSelectedItemRef.get();
+            if(item?.id===scope.itemId && item.type==='agent'){
+                if(item.config)item.config.topics=remaining;
+                if(currentTopicIdRef.get()===scope.topicId && remaining?.length)await chatManager.selectTopic(remaining[0].id);
+                await window.topicListManager?.loadTopicList();
+            }
+            return;
+        }
+        if(kind==='streamReset'){for(const id of liveReplies.keys())forgetLive(id);return;}
+        if(kind==='streamEnd'){forgetLive(id);return;}
+        if(kind==='stream'){
+            let view=liveReplies.get(id);
+            if(offset===0){
+                forgetLive(id);
+                const el=document.createElement('section'),label=document.createElement('strong'),text=document.createTextNode('');
+                el.className='shared-live-reply';el.dataset.replyId=id;label.textContent=scope.itemId+' · 正在回复';el.append(label,text);liveTray.append(el);
+                view={scope,el,text};liveReplies.set(id,view);displayLive();
+            }
+            if(view && view.text.length===offset){const pin=view.el.scrollHeight-view.el.clientHeight-view.el.scrollTop<24;view.text.appendData(body);if(pin)view.el.scrollTop=view.el.scrollHeight;}
+            return;
+        }
+        const open = async () => {
+            if(currentSelectedItemRef.get()?.id!==scope.itemId){
+                const item=window.itemListManager.findItemById(scope.itemId,'agent');if(!item)return;
+                await chatManager.selectItem(item.id,'agent',item.name,item.avatarUrl,item.config||item);
+            }
+            await chatManager.selectTopic(scope.topicId);
+        };
+        if(kind==='open')return open();
+        if(kind==='refresh'){
+            if(currentSelectedItemRef.get()?.id===scope.itemId)await window.topicListManager?.loadTopicList();
+            return syncAdmissionHistory(scope);
+        }
+        if(kind==='alert' && !document.getElementById(id)){
+            const bar=document.createElement('aside');bar.id=id;bar.dataset.topic=scope.topicId;bar.dataset.agent=scope.itemId;bar.className='shared-topic-alert';bar.setAttribute('aria-label','话题提醒');
+            const jump=document.createElement('button');jump.type='button';const heading=document.createElement('strong');heading.textContent=title;const preview=document.createElement('span');preview.textContent=body;jump.append(heading,preview);jump.onclick=()=>{bar.remove();void open();};
+            const close=document.createElement('button');close.type='button';close.textContent='×';close.ariaLabel='关闭提醒';close.onclick=()=>bar.remove();
+            let tray=document.querySelector('.shared-topic-tray');if(!tray){tray=document.createElement('div');tray.className='shared-topic-tray';tray.setAttribute('aria-live','polite');document.body.append(tray);}
+            bar.append(jump,close);tray.append(bar);
+        }
+    });
+    chatAPI.resumeSharedStreams?.();
     const stopAdmissionCommitted = chatAPI.onTopicAdmissionCommitted(({ scope }) => {
         syncAdmissionHistory(scope).catch(error => console.error('[Admission] sync failed', error));
     });
@@ -1391,6 +1450,7 @@ mainChatSettingsPresentationOwner.configureStartup({
     ownedRendererSubscriptions.add({
         dispose() {
             stopAdmissionSelection();
+            stopSharedTopic?.();stopLiveSelection();stopLiveIntent();liveTray.remove();
             stopAdmissionCommitted();
             stopAdmissionAdvance();
             admissionQueueView.dispose();

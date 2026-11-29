@@ -556,6 +556,16 @@ function startDistributedServerAfterRenderer() {
             console.log('[Main] Renderer is ready. Initializing distributed server in the background...');
             const DistributedServer = require('./VCPDistributedServer/VCPDistributedServer.js');
             server = new DistributedServer({
+                onSharedDelete: async ({maid,topic}) => {
+                    if(typeof maid!=='string'||typeof topic!=='string'||!/^[A-Za-z0-9_-]{1,160}$/.test(topic))return false;
+                    const a=await pluginAgentOperationService.findAgent(maid);
+                    if(a.name!==maid&&a.id!==maid)return false;
+                    const result=await chatHandlers.removeSharedTopic(a.id,topic);
+                    if(!result?.success)return false;
+                    mainWindow?.webContents.send('contact:shared',{kind:'removed',maid,scope:{itemType:'agent',itemId:a.id,topicId:topic},remaining:result.remainingTopics});
+                    return true;
+                },
+                contactDeviceId: require('./modules/services/contactDevice').configure(APP_DATA_ROOT_IN_PROJECT, settings.vcpLogUrl),
                 mainServerUrl: settings.vcpLogUrl,
                 vcpKey: settings.vcpLogKey,
                 serverName: 'VCPChat-Desktop-Client-Distributed-Server',
@@ -1349,6 +1359,17 @@ if (!gotTheLock) {
             prepareDispatchTopic: request => pluginAgentOperationService.prepareDispatchTopic(request),
         });
         pluginAgentOperationService = new PluginAgentOperationService({
+            sharedUI: (kind,data) => {
+                if (!mainWindow || mainWindow.isDestroyed()) throw Error('聊天窗口不可用');
+                mainWindow.webContents.send('contact:shared', {kind,...data});
+                if (kind === 'alert' && !mainWindow.isFocused()) {
+                    const { Notification } = require('electron');
+                    if (Notification.isSupported()) {
+                        const n = new Notification({title:data.title,body:data.body});
+                        n.on('click',()=>{if(mainWindow.isDestroyed())return;mainWindow.show();mainWindow.focus();mainWindow.webContents.send('contact:shared',{kind:'open',...data});}); n.show();
+                    }
+                }
+            },
             topicDelivery,
             topicResolver: topicConversationResolver,
             agentDir: AGENT_DIR,
@@ -2000,6 +2021,10 @@ if (!gotTheLock) {
         });
         // 渲染器把监听器都挂好后发一次就绪信号：记为 renderer-ready 启动标记，并把整条启动时间线写进稳定性日志。
         // 只认主窗口；渲染进程恢复后的第二次就绪不改时间（标记只记第一次）。
+        ipcMain.on('contact:resume-streams', event=>{
+            if(mainWindow?.webContents===event.sender && distributedServer?.contactDeviceId && distributedServer.ws?.readyState===1)
+                distributedServer.sendMessage({type:'shared_stream_subscribe'});
+        });
         ipcMain.on('lifecycle:renderer-ready', event => {
             if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
             if (launchMarks.mark('renderer-ready')) stabilityLog.note('launch', launchMarks.summary());

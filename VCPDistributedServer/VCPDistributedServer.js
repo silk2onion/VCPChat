@@ -44,6 +44,7 @@ function isLoopbackAddress(address) {
 
 class DistributedServer {
     constructor(config = {}) {
+        this.contactDeviceId = config.contactDeviceId;
         this.mainServerUrl = config.mainServerUrl;
         this.vcpKey = config.vcpKey;
         this.serverName = config.serverName || 'Unnamed-Distributed-Server';
@@ -59,6 +60,7 @@ class DistributedServer {
         this.loomManager = config.loomManager || null; // Shared VCP Loom manager owned by Electron.
         this.scriptoriumAgentControl = config.scriptoriumAgentControl || null;
         this.pluginAgentOperationService = config.pluginAgentOperationService || null;
+        this.onSharedDelete = config.onSharedDelete;
         this.chartService = config.chartService || null;
         this.gameService = config.gameService || null;
         this.workspaceService = config.workspaceService || null; // 工作区只读门面（白名单来源）
@@ -317,6 +319,7 @@ class DistributedServer {
             console.log(`[${this.serverName}] Disconnected from main server.`);
             // 新增：清理静态占位符更新定时器
             this.clearStaticPlaceholderUpdates();
+            if(this.contactDeviceId && this.rendererProcess && !this.rendererProcess.isDestroyed())this.rendererProcess.send('contact:shared',{kind:'streamReset'});
             this.scheduleReconnect();
         });
 
@@ -372,6 +375,7 @@ class DistributedServer {
                 type: 'register_tools',
                 data: {
                     serverName: this.serverName,
+                    ...(this.contactDeviceId ? {capabilities:{contactDeviceId:this.contactDeviceId,sharedTopics:1,sharedStreams:1,sharedDeletes:this.onSharedDelete?1:0}} : {}),
                     tools: manifests
                 }
             };
@@ -622,6 +626,14 @@ class DistributedServer {
             const parsedMessage = JSON.parse(message);
             if (this.debugMode) console.log(`[${this.serverName}] Received message from main server:`, parsedMessage.type);
 
+            if(parsedMessage.type==='shared_topic_removed' && this.contactDeviceId && this.onSharedDelete){
+                if(await this.onSharedDelete(parsedMessage.data))this.sendMessage({type:'shared_delete_applied',data:parsedMessage.data});
+                return;
+            }
+            if(parsedMessage.type==='shared_stream' && this.contactDeviceId && this.rendererProcess && !this.rendererProcess.isDestroyed()){
+                this.rendererProcess.send('contact:shared',parsedMessage.data);
+                return;
+            }
             if (parsedMessage.type === 'execute_tool') {
                 await this.handleToolExecutionRequest(parsedMessage.data);
             }

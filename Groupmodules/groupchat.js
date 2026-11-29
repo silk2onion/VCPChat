@@ -303,6 +303,7 @@ function stripInternalMessageMetadata(messages) {
 
 function buildGroupRequestBody(messagesForAI, modelConfig, messageId, context = null) {
     const vcpchatExtensions = buildVcpChatExtensionsFromMessages(messagesForAI, context, messageId);
+    if (vcpchatExtensions && context?.contactActivity) vcpchatExtensions.contactActivity = context.contactActivity;
     const requestBody = {
         messages: stripInternalMessageMetadata(messagesForAI),
         ...modelConfig,
@@ -1571,7 +1572,8 @@ ${canvasData.errors || 'No errors'}
                         model: modelConfigForAgent.model,
                         temperature: modelConfigForAgent.temperature,
                         stream: modelConfigForAgent.stream
-                    }, messageIdForAgentResponse, { groupId, topicId, agentId, agentName, isGroupMessage: true })),
+                    }, messageIdForAgentResponse, { groupId, topicId, agentId, agentName, isGroupMessage: true,
+                        contactActivity: userMessageEntry.role === 'user' ? require('../modules/services/contactDevice').humanSend(userMessageEntry.id, globalVcpSettings.vcpUrl) : undefined })),
                     signal: controller.signal,
                     dispatcher: getChatStreamDispatcher({ hasBodyWatchdog: modelConfigForAgent.stream })
                 });

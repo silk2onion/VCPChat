@@ -26,5 +26,5 @@ test('the command run store loads without side effects so the main process can r
  const script="const store=require(process.argv[1]);const loaded=Object.keys(require.cache).map(f=>f.replaceAll('\\\\','/')).filter(f=>!f.includes('/node_modules/'));process.stdout.write(JSON.stringify({exports:Object.keys(store),loaded}));";
  const out=JSON.parse(execFileSync(process.execPath,['-e',script,path.join(root,'VCPDistributedServer/Plugin/PowerShellExecutor/commandRunStore.js')],{encoding:'utf8'}));
  assert.deepEqual(out.exports.sort(),['COMMAND_RUN_RAW_LIMIT','appendCommandRunOutput','beginCommandRun','finishCommandRun','getCommandRun','listCommandRuns','subscribeCommandRuns']);
- assert.deepEqual(out.loaded.map(f=>path.basename(f)).sort(),['commandRunStore.js','terminalOutputSanitizer.js']);
+ assert.deepEqual(out.loaded.map(f=>path.basename(f)).sort(),['commandRunStore.js','secretRedactor.js','terminalOutputSanitizer.js']);
 });

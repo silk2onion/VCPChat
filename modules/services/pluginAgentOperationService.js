@@ -164,6 +164,7 @@ class PluginAgentOperationService {
         appDataRoot,
         logger = console,
         idempotencyTtlMs = 10 * 60 * 1000,
+        sharedUI = null,
         topicDelivery = null,
         topicResolver = null,
     } = {}) {
@@ -178,6 +179,7 @@ class PluginAgentOperationService {
         this.groupDir = path.join(this.appDataRoot, 'AgentGroups');
         this.logger = logger;
         this.idempotencyTtlMs = idempotencyTtlMs;
+        this.sharedUI = sharedUI;
         this.topicDelivery = topicDelivery;
         this.topicResolver = topicResolver;
         this.completedRequests = new Map();
@@ -915,6 +917,9 @@ class PluginAgentOperationService {
     }
     async processTopicCommand(args = {}, executionContext = {}) {
         const command = args.command || args.tool_name;
+        if (['ApplySharedMessage','NotifySharedTopic','DescribeSharedTopic'].includes(command)) {
+            return require('./sharedTopicReplica')(this,args);
+        }
         if (command === 'ReadTopicContent') throw new Error('历史读取已迁移至 TopicMemo.GetTopicContent');
         if (command === 'ListUnlockedTopics' || command === 'ReadUnlockedTopics') {
             throw new Error('手动话题锁已退役；请使用 TopicMemo.ListTopics 发现话题，并按 ID 点读所需正文');
@@ -940,7 +945,19 @@ class PluginAgentOperationService {
         }
 
         if (command === 'CreateTopic' || command === 'CreateFlowlockTopic') {
-            const agent = await this.findAgent(args.maid);
+            const contactId = command === 'CreateTopic' ? args.contact_delivery_id : undefined;
+            if (contactId !== undefined && (typeof contactId !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(contactId))) throw Error('Invalid contact_delivery_id');
+            let agent;
+            try { agent = await this.findAgent(args.maid); }
+            catch (e) {
+                if (contactId) return {contact_delivery_id:contactId, contact_unavailable:true};
+                throw e;
+            }
+            if (contactId) {
+                if (args.maid !== agent.id && args.maid !== agent.name) return {contact_delivery_id:contactId, contact_unavailable:true};
+                const prior = agent.topics?.find(t => t.contactDeliveryId === contactId);
+                if (prior || args.contact_receipt_only === true) return {contact_delivery_id:contactId, topic_id:prior?.id || null};
+            }
             if (typeof args.topic_name !== 'string' || !args.topic_name.trim()) {
                 throw new TypeError('topic_name 不能为空。');
             }
@@ -965,6 +982,7 @@ class PluginAgentOperationService {
                 createdAt: timestamp,
 
                 unread: true,
+                ...(contactId ? {contactDeliveryId:contactId} : {}),
                 creatorSource: 'plugin:TopicSponsor',
                 _creator: { agentName: agent.name, agentId: agent.id, timestamp },
                 ...(flowlockRequest ? { flowlockRequest } : {}),
@@ -992,6 +1010,7 @@ class PluginAgentOperationService {
                     topic_name: topic.name,
                     agent_name: agent.name,
                     agent_id: agent.id,
+                    ...(contactId ? {contact_delivery_id:contactId} : {}),
                     initial_message: args.initial_message,
                     ...(flowlockRequest ? {
                         request_id: flowlockRequest.requestId,

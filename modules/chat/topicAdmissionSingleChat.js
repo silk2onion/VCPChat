@@ -29,8 +29,9 @@ export async function prepareTopicAdmissionSingleChat({
         ...createRequestTextOptions?.(agentConfig, requestHistory, currentUserMessageId),
         settings, agentConfig,
         history: history.filter(message => !message.isThinking),
-        messageId, context,
-        currentUserMessageId: request.automatic ? undefined : request.messageId,
+        messageId, context: currentUserMessageId ? { ...context, humanSendId: currentUserMessageId,
+            sharedConversation:{maid:agentConfig.name,topic:topicId,title:agentConfig.topics?.find(t=>t.id===topicId)?.name||topicId,text:requestHistory.find(m=>m.id===currentUserMessageId)?.content} } : context,
+        currentUserMessageId,
         temporaryPrompt: request.automatic ? request.invitePrompt || DEFAULT_TOPIC_REPLY_INVITE : undefined,
     });
     if (!settings.vcpServerUrl) throw new Error('VCP 服务器 URL 未配置');
