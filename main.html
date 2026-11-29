@@ -93,7 +93,17 @@
     <script src="vendor/pixi-unsafe-eval.min.js"></script> <!-- Pixi 官方 CSP polyfill：以无 eval 实现替换动态编译路径 -->
     <script src="vendor/morphdom.min.js"></script>
     <link rel="stylesheet" href="styles/ui-system/status-tokens.css">
-</head>
+<style>
+.shared-live-reply{margin:0 0 8px;padding:9px 13px;border-radius:4px 12px 12px 4px;background:var(--panel-bg,Canvas);border-inline-start:3px solid var(--accent-color,#8d77bd);color:var(--primary-text,CanvasText);max-height:28vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+.shared-live-reply strong{display:block;font-size:.85em;color:var(--secondary-text,currentColor);margin-bottom:5px}
+.shared-topic-tray{position:fixed;right:20px;bottom:20px;z-index:9999;display:grid;gap:6px;max-width:min(25rem,85vw)}
+.shared-topic-alert{display:flex;align-items:center;background:var(--secondary-bg,Canvas);color:var(--primary-text,CanvasText);box-shadow:0 4px 18px #0004;border-radius:10px;padding:5px}
+.shared-topic-alert button{background:transparent;color:inherit;border:0;padding:8px;cursor:pointer}
+.shared-topic-alert button:first-child{min-width:0;flex:1;text-align:left}
+.shared-topic-alert button strong,.shared-topic-alert button span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.shared-topic-alert button strong{font-size:14px;margin-bottom:3px}
+.shared-topic-alert button span{font-size:13px}
+</style></head>
 
 <body data-theme-pending="true" data-vcp-theme="light">
     <div id="startupInitializationStatus" class="startup-initialization-status" role="status" aria-live="polite" hidden></div>

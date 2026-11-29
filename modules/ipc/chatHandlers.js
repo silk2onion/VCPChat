@@ -166,6 +166,7 @@ function omitUnsetOptionalModelParams(modelConfig = {}) {
  * @param {function} context.startSelectionListener - Function to start the selection listener.
  */
 let ipcHandlersRegistered = false;
+let deleteAgentTopic;
 const flowlockClaimLocks = new Map();
 const vcpStreamTasks = new SenderTaskRegistry({ label: 'vcp-stream-tasks' });
 const INTERRUPT_TIMEOUT_MS = 5000;
@@ -792,7 +793,7 @@ function initialize(mainWindow, context) {
         }
     });
 
-    ipcMain.handle('delete-topic', async (event, agentId, topicIdToDelete) => {
+    deleteAgentTopic = async (agentId, topicIdToDelete, shared = false) => {
         try {
             if (agentConfigManager) {
                 // 先读取当前配置进行验证
@@ -800,15 +801,19 @@ function initialize(mainWindow, context) {
                 if (!currentConfig.topics || !Array.isArray(currentConfig.topics)) {
                     return { error: `配置文件损坏或缺少话题列表。` };
                 }
-                if (!currentConfig.topics.some(t => t.id === topicIdToDelete)) {
+                const listed=currentConfig.topics.some(t => t.id === topicIdToDelete);
+                if (!listed && !shared) {
                     return { error: `未找到要删除的话题 ID: ${topicIdToDelete}` };
                 }
 
                 const replacementTimestamp = Date.now();
                 const replacementTopicId = `topic_${replacementTimestamp}`;
                 let replacementCreated = false;
-                let remainingTopics;
-                await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
+                let remainingTopics=currentConfig.topics;
+                const removeHistory=()=>historyMutationQueue.run(
+                    {itemId:agentId,itemType:'agent',topicId:topicIdToDelete},
+                    ()=>fs.remove(path.join(USER_DATA_DIR,agentId,'topics',topicIdToDelete)));
+                if(listed) await agentConfigManager.updateAgentConfig(agentId, existingConfig => {
                     let filtered = (existingConfig.topics || []).filter(topic => topic.id !== topicIdToDelete);
                     if (filtered.length === 0) {
                         filtered = [{
@@ -827,12 +832,8 @@ function initialize(mainWindow, context) {
                         const historyPath = path.join(replacementTopicHistoryDir, 'history.json');
                         if (!await fs.pathExists(historyPath)) await fs.writeJson(historyPath, [], { spaces: 2 });
                     }
-                    const topicDataDir = path.join(USER_DATA_DIR, agentId, 'topics', topicIdToDelete);
-                    await historyMutationQueue.run(
-                        { itemId: agentId, itemType: 'agent', topicId: topicIdToDelete },
-                        () => fs.remove(topicDataDir)
-                    );
-                } });
+                    await removeHistory();
+                } }); else await removeHistory(); // complete a deletion interrupted after the config write
                 const topicBackupPath = path.join(AGENT_DIR, agentId, 'config.topic.backup.json');
                 if (await fs.pathExists(topicBackupPath)) {
                     try {
@@ -861,7 +862,8 @@ function initialize(mainWindow, context) {
             console.error(`删除Agent ${agentId} 的话题 ${topicIdToDelete} 失败:`, error);
             return { error: error.message };
         }
-    });
+    };
+    ipcMain.handle('delete-topic', (_event,agentId,topicId)=>deleteAgentTopic(agentId,topicId));
 
     ipcMain.handle('handle-file-paste', async (event, agentId, topicId, fileData) => {
         if (!topicId) return { error: "处理文件粘贴失败: topicId 未提供。" };
@@ -1387,6 +1389,8 @@ function initialize(mainWindow, context) {
             if (context) console.log('上下文:', context);
 
             const vcpchatExtensions = buildVcpChatExtensionsFromMessages(messages, context, messageId);
+            const contact = require('../services/contactDevice').humanSend(context?.humanSendId, finalVcpUrl);
+            if (contact && vcpchatExtensions) vcpchatExtensions.contactActivity = {...contact,conversation:context?.sharedConversation && {...context.sharedConversation,replyId:messageId,sharedStream:1}};
             messages = stripInternalMessageMetadata(messages);
 
             // 🔧 在发送前验证请求体
@@ -1915,4 +1919,5 @@ function initialize(mainWindow, context) {
 module.exports = {
     initialize,
     getVcpStreamTaskSnapshot,
+    removeSharedTopic: (agentId,topicId)=>deleteAgentTopic(agentId,topicId,true),
 };
