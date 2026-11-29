@@ -26,6 +26,9 @@ function setup() {
     const dependencies = new Map([
         ['electron', { ipcMain, dialog: {}, BrowserWindow: {} }],
         ['fs-extra', fse], ['path', path], ['crypto', require('node:crypto')],
+        ['../utils/vcpServerRoutes', require('../modules/utils/vcpServerRoutes.js')],
+        ['../chat/sleepStreamIdle', require('../modules/chat/sleepStreamIdle.js')],
+        ['../chat/sleepStreamRequests', require('../modules/chat/sleepStreamRequests.js')],
         ['../services/senderTaskRegistry', require('../modules/services/senderTaskRegistry.js')],
         ['../services/toolLoopHandoff', require('../modules/services/toolLoopHandoff.js')],
         ['../contextSanitizer', require('../modules/contextSanitizer.js')],
