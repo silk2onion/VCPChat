@@ -2,6 +2,13 @@
 import * as cssTree from '../../node_modules/css-tree/dist/csstree.esm.js';
 import { replaceMarkdownCodeDomains } from './markdownCodeDomainScanner.js';
 import { createMathRenderer } from './mathRenderer.js';
+import { replaceInlineDollarMath } from './inlineDollarMath.js';
+import { linkProseUrls } from './proseLinks.js';
+import {
+    scopeRootAwareSelector,
+    hasExplicitThemeSelectors,
+    buildLightThemeOverrides,
+} from './htmlThemeAdapter.js';
 
 /** Creates one rendered-content interaction owner for one MessageRenderer instance. */
 export function createContentProcessor() {
@@ -784,6 +791,7 @@ function setupHtmlPreview(preElement, htmlContent) {
     const frameId = `vcp-frame-${Math.random().toString(36).substr(2, 9)}`;
 
     const destroyPreview = () => {
+        clearOwnedTimeouts(preElement);
         if (messageHandler) {
             ownerWindow.removeEventListener('message', messageHandler);
             messageHandler = null;
@@ -897,9 +905,12 @@ function setupHtmlPreview(preElement, htmlContent) {
                 container.appendChild(previewFrame);
             }
 
-            // 🟢 延迟隐藏代码块，确保iframe先显示
+            // Only the opening that scheduled this callback may hide the source.
+            const openedFrame = previewFrame;
             scheduleOwnedTimeout(preElement, () => {
-                preElement.style.display = 'none';
+                if (previewFrame === openedFrame && container.classList.contains('preview-mode')) {
+                    preElement.style.display = 'none';
+                }
             }, 50);
 
         } else {
@@ -1147,27 +1158,6 @@ function showErrorNotification(message) {
     }, 3000);
 }
 
-function looksLikeSafeSingleDollarMath(content) {
-    const trimmedContent = (content || '').trim();
-    if (!trimmedContent) return false;
-
-    const hasExplicitMathSignal = /\\|[\^_=+\-*/<>]|[A-Za-z]\s*\(|\b(?:lim|sum|int|frac|sqrt|text|mathrm|mathbf|alpha|beta|gamma|theta|lambda|mu|sigma|pi|infty)\b/i.test(trimmedContent);
-    const isSimpleNumericMath = /^[+-]?(?:\d+(?:[.,]\d+)*|\.\d+)(?:\s*(?:%|\\%|‰|°))?$/.test(trimmedContent);
-    const isSimpleIdentifierMath = /^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedContent);
-
-    // 数字开头的候选仍需严格检查，避免把价格与价格单位误当作公式。
-    // 此函数只处理单个 DOM 文本节点，不会跨 HTML 元素配对美元符号。
-    if (/^\d/.test(trimmedContent) && !hasExplicitMathSignal && !isSimpleNumericMath) return false;
-
-    // 路径、模板表达式与 Markdown 表格跨列候选继续排除。
-    // 闭合的 `$x$`、`$n$`、`$abc$` 是标准行内数学；不闭合的 `$PATH` 不会匹配。
-    if (trimmedContent.startsWith('/')) return false;
-    if (trimmedContent.startsWith('{') && trimmedContent.endsWith('}')) return false;
-    if (trimmedContent.includes('|')) return false;
-
-    return hasExplicitMathSignal || isSimpleNumericMath || isSimpleIdentifierMath;
-}
-
 function normalizeSafeSingleDollarMathInTextNodes(root) {
     if (!root) return;
     const ownerDocument = root.ownerDocument;
@@ -1194,12 +1184,9 @@ function normalizeSafeSingleDollarMathInTextNodes(root) {
         nodes.push(node);
     }
 
-    nodes.forEach((textNode) => {
-        textNode.nodeValue = textNode.nodeValue.replace(/(^|[^\w\\$])\$([^\$\n]{1,1200}?)\$(?![\w])/g, (match, prefix, content) => {
-            if (!looksLikeSafeSingleDollarMath(content)) return match;
-            return `${prefix}\\(${content.trim()}\\)`;
-        });
-    });
+    for (const textNode of nodes) {
+        textNode.nodeValue = replaceInlineDollarMath(textNode.nodeValue, body => `\\(${body}\\)`);
+    }
 }
 
 /**
@@ -1233,6 +1220,9 @@ function processRenderedContent(contentDiv, settings = {}, { skipMath = false } 
 
     // 为超过 4 行的普通代码块添加复制按钮；HTML 预览块会与播放/返回按钮共用右上角工具栏
     setupCodeCopyButtons(contentDiv);
+
+    // AI 直接写的 HTML 不经过 Markdown 的裸链接规则，正文里的网址在这里补成链接
+    linkProseUrls(contentDiv);
 
     // Process interactive buttons, passing settings
     processInteractiveButtons(contentDiv, settings);
@@ -1270,17 +1260,21 @@ function escapeCssIdentifier(value) {
 
 function scopeSelector(selector, scopeId) {
     const scopeSelectorText = `#${escapeCssIdentifier(scopeId)}`;
-    const normalized = selector.trim();
-    if (!normalized) throw new SyntaxError('Empty selector is not allowed');
+    return scopeRootAwareSelector(selector, scopeSelectorText);
+}
 
-    // assistant HTML 中的 document 根选择器应映射到消息根，而不是成为其后代。
-    // 根标记后可能直接跟组合符、class、id、属性或伪类，不能只处理空白边界。
-    const rootSelectorRegex = /^(?::root|html|body)(?=$|[\s>+~.#[:])/i;
-    if (rootSelectorRegex.test(normalized)) {
-        return normalized.replace(rootSelectorRegex, scopeSelectorText);
-    }
-    if (/^::?[\w-]+$/.test(normalized)) return `${scopeSelectorText}${normalized}`;
-    return `${scopeSelectorText} ${normalized}`;
+function collectRuleDeclarations(ruleNode) {
+    const declarations = [];
+    if (!ruleNode?.block?.children) return declarations;
+    ruleNode.block.children.forEach((child) => {
+        if (child?.type !== 'Declaration') return;
+        declarations.push({
+            property: child.property,
+            value: cssTree.generate(child.value),
+            important: Boolean(child.important),
+        });
+    });
+    return declarations;
 }
 
 function scopeCss(cssString, scopeId) {
@@ -1306,11 +1300,14 @@ function scopeCss(cssString, scopeId) {
         });
         if (forbiddenReason) throw new SyntaxError(forbiddenReason);
 
+        const explicitTheme = hasExplicitThemeSelectors(ast, cssTree);
+        const ruleSnapshots = [];
+
         // css-tree 会递归访问 @media/@supports/@container/@layer 内的 Rule。
         // keyframes 内的 from/to/百分比步骤不是 DOM 选择器，必须保持原样。
         cssTree.walk(ast, {
             visit: 'Rule',
-            enter(node) {
+            enter(node, _item, list) {
                 const ownerAtRule = this.atrule;
                 if (ownerAtRule && /(?:^|-)keyframes$/i.test(ownerAtRule.name || '')) return;
                 if (!node.prelude || node.prelude.type !== 'SelectorList') {
@@ -1325,8 +1322,28 @@ function scopeCss(cssString, scopeId) {
                     context: 'selectorList',
                     positions: false
                 });
+
+                if (!explicitTheme && list) {
+                    ruleSnapshots.push({
+                        parentList: list,
+                        scopedSelectors,
+                        declarations: collectRuleDeclarations(node),
+                    });
+                }
             }
         });
+
+        if (!explicitTheme && ruleSnapshots.length > 0) {
+            const overrides = buildLightThemeOverrides(ruleSnapshots);
+            for (const override of overrides) {
+                const ruleAst = cssTree.parse(override.cssText, {
+                    context: 'rule',
+                    positions: false,
+                    parseCustomProperty: true,
+                });
+                override.parentList.appendData(ruleAst);
+            }
+        }
 
         const generated = cssTree.generate(ast);
         // 二次解析保证生成结果完整，避免不完整流式 CSS 被部分注入。

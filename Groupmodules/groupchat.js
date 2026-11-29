@@ -31,6 +31,23 @@ const {
 const topicTitleManager = require('./topicTitleManager');
 const { noteToolApprovalMessage, isWaitingForToolApproval, isWatchdogAbort, withWatchdogNote, getGroupErrorMessage, normalizeGroupFetchError } = require('./streamWatchdog');
 const { resolveGroupChatUrl } = require('./groupChatUrl');
+const { vcpServerEndpoint } = require('../modules/utils/vcpServerRoutes');
+const { readChatHttpError, chatResponseError } = require('../modules/chatRequestError');
+const { CHAT_STREAM_TIMEOUT_MS, getChatStreamDispatcher } = require('../modules/chat/sleepStreamIdle');
+const { createGroupStreamHistory, projectGroupFloor } = require('./groupHostedHistory');
+
+const GROUP_TTFT_TIMEOUT_MS = CHAT_STREAM_TIMEOUT_MS;
+const GROUP_CHUNK_IDLE_TIMEOUT_MS = CHAT_STREAM_TIMEOUT_MS;
+
+// 流式 HTTP 错误响应不会进入正文看门狗，单独兜底。
+async function readGroupHttpError(response, controller) {
+    const timer = setTimeout(() => controller.abort('error_body_timeout'), GROUP_CHUNK_IDLE_TIMEOUT_MS);
+    try {
+        return await readChatHttpError(response);
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 // 模式注册表 - 添加新模式只需在此注册
 const CHAT_MODES = {
@@ -117,6 +134,7 @@ function buildGroupAssistantHistoryEntry({
     agentId,
     agentName,
     agentConfig,
+    assistantSegments,
     content = '',
     modelResolution = null,
     model = undefined,
@@ -133,6 +151,7 @@ function buildGroupAssistantHistoryEntry({
             model: resolvedModel,
             modelSource: modelResolution?.usingUnifiedModel ? 'group_unified' : 'agent'
         } : {}),
+        ...(assistantSegments ? { assistantSegments } : {}),
         content,
         timestamp,
         id,
@@ -151,9 +170,7 @@ async function sendRemoteGroupInterrupt(messageId) {
         const globalSettings = await getVcpGlobalSettings();
         if (!globalSettings.vcpUrl || !globalSettings.vcpApiKey) return false;
 
-        const urlObj = new URL(globalSettings.vcpUrl);
-        urlObj.pathname = '/v1/interrupt';
-        const interruptUrl = urlObj.toString();
+        const interruptUrl = vcpServerEndpoint(globalSettings.vcpUrl, 'interrupt');
 
         console.log(`[GroupChat] Sending remote interrupt request to: ${interruptUrl}`);
         const response = await fetch(interruptUrl, {
@@ -1339,13 +1356,7 @@ ${canvasData.errors || 'No errors'}
                 }
             }
 
-            return attachTimestampMetaToVcpMessage(
-                {
-                    role: msg.role,
-                    content: vcpMessageContent, // This is now an array
-                },
-                msg
-            );
+            return projectGroupFloor(msg, vcpMessageContent, speakerName, textForAIContext, attachTimestampMetaToVcpMessage);
         });
 
         const contextForAgent = await Promise.all(contextForAgentPromises);
@@ -1373,6 +1384,7 @@ ${canvasData.errors || 'No errors'}
             });
             messagesForAI = [...sysMsgs, ...injected];
         }
+        messagesForAI = messagesForAI.flat();
         // --- VCP Thought Chain Stripping ---
         try {
             // 默认不注入元思考链，除非明确开启
@@ -1478,12 +1490,7 @@ ${canvasData.errors || 'No errors'}
                 stream: agentConfig.streamOutput === true || String(agentConfig.streamOutput) === 'true'
             };
 
-            // === 分阶段弹性超时设计 (Phased Timeout Architecture) ===
-            // 阶段 1: 等待 HTTP 响应头 (120秒)；fetch 返回即清除，不等待正文或 reasoning
-            // 阶段 2: 块间流式看门狗 (62秒)，开始收到流数据后若连续 62秒无新数据则熔断僵死
-            const GROUP_TTFT_TIMEOUT_MS = 120000;
-            const GROUP_CHUNK_IDLE_TIMEOUT_MS = 62000;
-
+            // 响应头等待和流式块间空闲分别计时。
             const controller = new AbortController();
             let activeTimer = null;
             // 在发送 agent_thinking 之前注册活动控制器，消除 200ms 缓冲窗内点击中止报 Request not found 的竞态
@@ -1567,7 +1574,8 @@ ${canvasData.errors || 'No errors'}
                         stream: modelConfigForAgent.stream
                     }, messageIdForAgentResponse, { groupId, topicId, agentId, agentName, isGroupMessage: true,
                         contactActivity: userMessageEntry.role === 'user' ? require('../modules/services/contactDevice').humanSend(userMessageEntry.id, globalVcpSettings.vcpUrl) : undefined })),
-                    signal: controller.signal
+                    signal: controller.signal,
+                    dispatcher: getChatStreamDispatcher({ hasBodyWatchdog: modelConfigForAgent.stream })
                 });
             } catch (fetchError) {
                 fetchError = normalizeGroupFetchError(fetchError, controller, GROUP_TTFT_TIMEOUT_MS);
@@ -1600,13 +1608,10 @@ ${canvasData.errors || 'No errors'}
             }
 
             if (!response.ok) {
-                trajectoryCall.finish({ error: { name: 'HTTPError', message: `VCP request failed: ${response.status}` } });
-                const errorText = await response.text();
-                console.error(`[GroupChat] VCP request failed for ${agentName}. Status: ${response.status}, Response Text:`, errorText);
-                let errorData = { message: `Server returned status ${response.status}`, details: errorText };
-                try { const parsedError = JSON.parse(errorText); if (typeof parsedError === 'object' && parsedError !== null) errorData = parsedError; } catch (e) { /* Not JSON */ }
-
-                const errorMessageToPropagate = `VCP request failed: ${response.status} - ${errorData.message || errorData.error || (typeof errorData === 'string' ? errorData : 'Unknown server error')}`;
+                const failure = await readGroupHttpError(response, controller);
+                const errorMessageToPropagate = failure.error;
+                console.error(`[GroupChat] VCP request failed for ${agentName}:`, failure.error);
+                trajectoryCall.finish({ error: { name: 'HTTPError', message: failure.error } });
                 const errorResponseEntry = buildGroupAssistantHistoryEntry({
                     id: messageIdForAgentResponse,
                     groupId,
@@ -1622,7 +1627,7 @@ ${canvasData.errors || 'No errors'}
 
                 if (typeof sendStreamChunkToRenderer === 'function') {
                     // Finalize the 'thinking' bubble with an error message
-                    sendStreamChunkToRenderer({ type: 'end', error: errorMessageToPropagate, fullResponse: `[错误] ${errorMessageToPropagate}`, messageId: messageIdForAgentResponse, context: agentStreamContext });
+                    sendStreamChunkToRenderer({ type: 'end', ...failure, fullResponse: `[错误] ${errorMessageToPropagate}`, messageId: messageIdForAgentResponse, context: agentStreamContext });
                 }
                 activeRequestControllers.delete(messageIdForAgentResponse);
                 continue; // Move to the next agent
@@ -1663,25 +1668,17 @@ ${canvasData.errors || 'No errors'}
 
                 // This function will now be awaited
                 async function processStreamForGroupAndUpdateHistory() {
+                    const hosted = createGroupStreamHistory();
                     let accumulatedResponse = "";
+                    let buffer = '';
                     try {
                         resetIdleTimer();
                         while (true) {
                             const { done, value } = await reader.read();
-                            if (done) {
-                            trajectoryCall.finish();
-                                clearTimeout(activeTimer);
-                                console.log(`[GroupChat] VCP stream ended for ${agentName} (msgId: ${messageIdForAgentResponse})`);
-                                const finalAiResponseEntry = { role: 'assistant', name: agentName, agentId: agentId, model: modelConfigForAgent.model, modelSource: modelResolution.usingUnifiedModel ? 'group_unified' : 'agent', content: accumulatedResponse, timestamp: Date.now(), id: messageIdForAgentResponse, isGroupMessage: true, groupId, topicId, avatarUrl: agentConfig.avatarUrl, avatarColor: agentConfig.avatarCalculatedColor };
-                                groupHistory = await persistAgentResponse(groupId, topicId, finalAiResponseEntry);
-                                if (typeof sendStreamChunkToRenderer === 'function') {
-                                    sendStreamChunkToRenderer({ type: 'end', messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId, agentName, isGroupMessage: true }, fullResponse: accumulatedResponse });
-                                }
-                                break;
-                            }
-                            resetIdleTimer();
-                            const chunkString = decoder.decode(value, { stream: true });
-                            const lines = chunkString.split('\n').filter(line => line.trim() !== '');
+                            if (!done) resetIdleTimer();
+                            buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+                            const lines = buffer.split('\n');
+                            buffer = done ? '' : lines.pop();
                             for (const line of lines) {
                                 if (line.startsWith('data: ')) {
                                     const jsonData = line.substring(5).trim();
@@ -1689,6 +1686,7 @@ ${canvasData.errors || 'No errors'}
                                     trajectoryCall.finish();
                                         console.log(`[GroupChat] VCP stream explicit [DONE] for ${agentName} (msgId: ${messageIdForAgentResponse})`);
                                         const doneAiResponseEntry = { role: 'assistant', name: agentName, agentId: agentId, model: modelConfigForAgent.model, modelSource: modelResolution.usingUnifiedModel ? 'group_unified' : 'agent', content: accumulatedResponse, timestamp: Date.now(), id: messageIdForAgentResponse, isGroupMessage: true, groupId, topicId, avatarUrl: agentConfig.avatarUrl, avatarColor: agentConfig.avatarCalculatedColor };
+                                        Object.assign(doneAiResponseEntry, hosted.fields());
                                         groupHistory = await persistAgentResponse(groupId, topicId, doneAiResponseEntry);
                                         if (typeof sendStreamChunkToRenderer === 'function') {
                                             sendStreamChunkToRenderer({ type: 'end', messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId, agentName, isGroupMessage: true }, fullResponse: accumulatedResponse });
@@ -1697,41 +1695,12 @@ ${canvasData.errors || 'No errors'}
                                     }
                                     try {
                                         const parsedChunk = JSON.parse(jsonData);
+                                        const responseError = chatResponseError(parsedChunk);
+                                        if (responseError) throw responseError;
                                         trajectoryCall.chunk(parsedChunk);
 
-                                        // 更全面的安全检查，处理各种可能的响应格式
-                                        let hasContent = false;
-
-                                        // 标准OpenAI格式 (choices[0].delta.content)
-                                        if (parsedChunk.choices && Array.isArray(parsedChunk.choices) && parsedChunk.choices.length > 0) {
-                                            const choice = parsedChunk.choices[0];
-                                            if (choice && choice.delta) {
-                                                if (typeof choice.delta.content === 'string' && choice.delta.content !== '') {
-                                                    accumulatedResponse += choice.delta.content;
-                                                    hasContent = true;
-                                                }
-                                            }
-                                        }
-
-                                        // 备选格式1 (delta.content)
-                                        if (!hasContent && parsedChunk.delta) {
-                                            if (typeof parsedChunk.delta.content === 'string' && parsedChunk.delta.content !== '') {
-                                                accumulatedResponse += parsedChunk.delta.content;
-                                                hasContent = true;
-                                            }
-                                        }
-
-                                        // 备选格式2 (content)
-                                        if (!hasContent && typeof parsedChunk.content === 'string' && parsedChunk.content !== '') {
-                                            accumulatedResponse += parsedChunk.content;
-                                            hasContent = true;
-                                        }
-
-                                        // 备选格式3 (message.content) - 某些API的格式
-                                        if (!hasContent && parsedChunk.message && typeof parsedChunk.message.content === 'string' && parsedChunk.message.content !== '') {
-                                            accumulatedResponse += parsedChunk.message.content;
-                                            hasContent = true;
-                                        }
+                                        const hasContent = hosted.push(parsedChunk);
+                                        accumulatedResponse = hosted.text;
 
                                         // 总是发送chunk事件，即使没有新内容（保持流的连续性）
                                         if (typeof sendStreamChunkToRenderer === 'function') {
@@ -1744,6 +1713,7 @@ ${canvasData.errors || 'No errors'}
                                             });
                                         }
                                     } catch (e) {
+                                        if (e?.isChatResponseError) throw e;
                                         console.error(`[GroupChat] Failed to parse VCP stream chunk JSON for ${agentName}:`, e, 'Raw data:', jsonData);
                                         if (typeof sendStreamChunkToRenderer === 'function') {
                                             sendStreamChunkToRenderer({ type: 'data', chunk: { raw: jsonData, error: 'json_parse_error' }, messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId, agentName, isGroupMessage: true } });
@@ -1751,9 +1721,22 @@ ${canvasData.errors || 'No errors'}
                                     }
                                 }
                             }
+                            if (done) {
+                                trajectoryCall.finish();
+                                clearTimeout(activeTimer);
+                                console.log(`[GroupChat] VCP stream ended for ${agentName} (msgId: ${messageIdForAgentResponse})`);
+                                const finalAiResponseEntry = { role: 'assistant', name: agentName, agentId: agentId, model: modelConfigForAgent.model, modelSource: modelResolution.usingUnifiedModel ? 'group_unified' : 'agent', content: accumulatedResponse, timestamp: Date.now(), id: messageIdForAgentResponse, isGroupMessage: true, groupId, topicId, avatarUrl: agentConfig.avatarUrl, avatarColor: agentConfig.avatarCalculatedColor };
+                                Object.assign(finalAiResponseEntry, hosted.fields());
+                                groupHistory = await persistAgentResponse(groupId, topicId, finalAiResponseEntry);
+                                if (typeof sendStreamChunkToRenderer === 'function') {
+                                    sendStreamChunkToRenderer({ type: 'end', messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId, agentName, isGroupMessage: true }, fullResponse: accumulatedResponse });
+                                }
+                                break;
+                            }
                         }
                     } catch (streamError) {
                         trajectoryCall.finish({ error: streamError, aborted: streamError?.name === 'AbortError' });
+                        if (streamError?.isChatResponseError) await reader.cancel().catch(() => {});
                         if (isWatchdogAbort(streamError, controller)) {
                             // 看门狗熔断：reader 抛出的是 abort 的字符串原因，没有 .message；已收到的内容（可能含已执行的工具调用和结果）要留下
                             console.warn(`[GroupChat] VCP stream for ${agentName} (msgId: ${messageIdForAgentResponse}) stopped by the idle watchdog.`);
@@ -1767,6 +1750,7 @@ ${canvasData.errors || 'No errors'}
                                 agentConfig,
                                 modelResolution,
                                 model: modelConfigForAgent.model,
+                                ...hosted.fields(partialContent),
                                 content: partialContent,
                                 interrupted: true,
                                 finishReason: 'interrupted'
@@ -1787,6 +1771,7 @@ ${canvasData.errors || 'No errors'}
                                 agentConfig,
                                 modelResolution,
                                 model: modelConfigForAgent.model,
+                                ...hosted.fields(),
                                 content: accumulatedResponse,
                                 interrupted: true,
                                 finishReason: 'interrupted'
@@ -1798,7 +1783,9 @@ ${canvasData.errors || 'No errors'}
                             }
                         } else {
                             console.error(`[GroupChat] VCP stream reading error for ${agentName}:`, streamError);
-                            const errorText = `[System Message] ${agentName} stream processing error: ${streamError.message}`;
+                            const errorText = streamError.isChatResponseError
+                                ? [accumulatedResponse, `[错误] ${streamError.message}`].filter(Boolean).join('\n\n')
+                                : `[System Message] ${agentName} stream processing error: ${streamError.message}`;
                             const streamErrorResponseEntry = buildGroupAssistantHistoryEntry({
                                 id: messageIdForAgentResponse,
                                 groupId,
@@ -1808,11 +1795,16 @@ ${canvasData.errors || 'No errors'}
                                 agentConfig,
                                 modelResolution,
                                 model: modelConfigForAgent.model,
+                                ...hosted.fields(errorText),
                                 content: errorText
                             });
                             groupHistory = await persistAgentResponse(groupId, topicId, streamErrorResponseEntry);
                             if (typeof sendStreamChunkToRenderer === 'function') {
-                                sendStreamChunkToRenderer({ type: 'error', error: `VCP stream reading error: ${streamError.message}`, messageId: messageIdForAgentResponse, context: agentStreamContext });
+                                if (streamError.isChatResponseError) {
+                                    sendStreamChunkToRenderer({ type: 'end', error: streamError.message, status: streamError.status, fullResponse: errorText, messageId: messageIdForAgentResponse, context: agentStreamContext });
+                                } else {
+                                    sendStreamChunkToRenderer({ type: 'error', error: `VCP stream reading error: ${streamError.message}`, messageId: messageIdForAgentResponse, context: agentStreamContext });
+                                }
                             }
                         }
                     } finally {
@@ -2129,13 +2121,7 @@ ${canvasData.errors || 'No errors'}
             }
         }
 
-        return attachTimestampMetaToVcpMessage(
-            {
-                role: msg.role,
-                content: vcpMessageContent,
-            },
-            msg
-        );
+        return projectGroupFloor(msg, vcpMessageContent, speakerName, textForAIContext, attachTimestampMetaToVcpMessage);
     });
 
     const contextForAgent = await Promise.all(contextForAgentPromises);
@@ -2177,6 +2163,7 @@ ${canvasData.errors || 'No errors'}
         });
         messagesForAI = [...sysMsgs, ...injected];
     }
+    messagesForAI = messagesForAI.flat();
     // --- VCP Thought Chain Stripping ---
     try {
         // 默认不注入元思考链，除非明确开启
@@ -2285,12 +2272,7 @@ ${canvasData.errors || 'No errors'}
             stream: agentConfig.streamOutput === true || String(agentConfig.streamOutput) === 'true'
         };
 
-        // === 分阶段弹性超时设计 (Phased Timeout Architecture) - Jev / 点名邀请 ===
-        // 阶段 1: 等待 HTTP 响应头 (120秒)；fetch 返回即清除，不等待正文或 reasoning
-        // 阶段 2: 块间流式看门狗 (62秒)，开始收到流数据后若连续 62秒无新数据则熔断僵死
-        const GROUP_TTFT_TIMEOUT_MS = 120000;
-        const GROUP_CHUNK_IDLE_TIMEOUT_MS = 62000;
-
+        // 响应头等待和流式块间空闲分别计时。
         const controller = new AbortController();
         const abortFromSession = () => controller.abort();
         if (options.signal?.aborted) controller.abort();
@@ -2372,7 +2354,8 @@ ${canvasData.errors || 'No errors'}
                     stream: modelConfigForAgent.stream,
                     max_tokens: modelConfigForAgent.max_tokens
                 }, messageIdForAgentResponse, { groupId, topicId, agentId: invitedAgentId, agentName, isGroupMessage: true })),
-                signal: controller.signal
+                signal: controller.signal,
+                dispatcher: getChatStreamDispatcher({ hasBodyWatchdog: modelConfigForAgent.stream })
             });
         } catch (fetchError) {
             fetchError = normalizeGroupFetchError(fetchError, controller, GROUP_TTFT_TIMEOUT_MS);
@@ -2406,13 +2389,10 @@ ${canvasData.errors || 'No errors'}
         }
 
         if (!response.ok) {
-            trajectoryCall.finish({ error: { name: 'HTTPError', message: `VCP request failed: ${response.status}` } });
-            const errorText = await response.text();
-            console.error(`[GroupChat Invite] VCP request failed for ${agentName}. Status: ${response.status}, Response Text:`, errorText);
-            let errorData = { message: `Server returned status ${response.status}`, details: errorText };
-            try { const parsedError = JSON.parse(errorText); if (typeof parsedError === 'object' && parsedError !== null) errorData = parsedError; } catch (e) { /* Not JSON */ }
-
-            const errorMessageToPropagate = `VCP request failed (invite): ${response.status} - ${errorData.message || errorData.error || (typeof errorData === 'string' ? errorData : 'Unknown server error')}`;
+            const failure = await readGroupHttpError(response, controller);
+            const errorMessageToPropagate = failure.error;
+            console.error(`[GroupChat Invite] VCP request failed for ${agentName}:`, failure.error);
+            trajectoryCall.finish({ error: { name: 'HTTPError', message: failure.error } });
             const errorResponseEntry = buildGroupAssistantHistoryEntry({
                 id: messageIdForAgentResponse,
                 groupId,
@@ -2427,10 +2407,10 @@ ${canvasData.errors || 'No errors'}
             groupHistory = await persistResponse(groupId, topicId, errorResponseEntry);
 
             if (typeof sendStreamChunkToRenderer === 'function') {
-                sendStreamChunkToRenderer({ type: 'end', error: errorMessageToPropagate, fullResponse: `[错误] ${errorMessageToPropagate}`, messageId: messageIdForAgentResponse, context: invitedStreamContext });
+                sendStreamChunkToRenderer({ type: 'end', ...failure, fullResponse: `[错误] ${errorMessageToPropagate}`, messageId: messageIdForAgentResponse, context: invitedStreamContext });
             }
             activeRequestControllers.delete(messageIdForAgentResponse);
-            return { interrupted: false, error: errorMessageToPropagate };
+            return { interrupted: false, ...failure };
         }
 
         if (modelConfigForAgent.stream) {
@@ -2465,30 +2445,24 @@ ${canvasData.errors || 'No errors'}
             };
 
             async function processStreamForInvitedAgent() {
+                const hosted = createGroupStreamHistory();
                 let accumulatedResponse = "";
+                let buffer = '';
                 try {
                     resetIdleTimer();
                     while (true) {
                         const { done, value } = await reader.read();
-                        if (done) {
-                        trajectoryCall.finish();
-                            clearTimeout(activeTimer);
-                            const finalAiResponseEntry = { role: 'assistant', name: agentName, agentId: invitedAgentId, model: modelConfigForAgent.model, modelSource: modelResolution.usingUnifiedModel ? 'group_unified' : 'agent', content: accumulatedResponse, timestamp: Date.now(), id: messageIdForAgentResponse, isGroupMessage: true, groupId, topicId, avatarUrl: agentConfig.avatarUrl, avatarColor: agentConfig.avatarCalculatedColor };
-                            groupHistory = await persistResponse(groupId, topicId, finalAiResponseEntry);
-                            if (typeof sendStreamChunkToRenderer === 'function') {
-                                sendStreamChunkToRenderer({ type: 'end', messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId: invitedAgentId, agentName, isGroupMessage: true }, fullResponse: accumulatedResponse });
-                            }
-                            break;
-                        }
-                        resetIdleTimer();
-                        const chunkString = decoder.decode(value, { stream: true });
-                        const lines = chunkString.split('\n').filter(line => line.trim() !== '');
+                        if (!done) resetIdleTimer();
+                        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+                        const lines = buffer.split('\n');
+                        buffer = done ? '' : lines.pop();
                         for (const line of lines) {
                             if (line.startsWith('data: ')) {
                                 const jsonData = line.substring(5).trim();
                                 if (jsonData === '[DONE]') {
                                 trajectoryCall.finish();
                                     const doneAiResponseEntry = { role: 'assistant', name: agentName, agentId: invitedAgentId, model: modelConfigForAgent.model, modelSource: modelResolution.usingUnifiedModel ? 'group_unified' : 'agent', content: accumulatedResponse, timestamp: Date.now(), id: messageIdForAgentResponse, isGroupMessage: true, groupId, topicId, avatarUrl: agentConfig.avatarUrl, avatarColor: agentConfig.avatarCalculatedColor };
+                                    Object.assign(doneAiResponseEntry, hosted.fields());
                                     groupHistory = await persistResponse(groupId, topicId, doneAiResponseEntry);
                                     if (typeof sendStreamChunkToRenderer === 'function') {
                                         sendStreamChunkToRenderer({ type: 'end', messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId: invitedAgentId, agentName, isGroupMessage: true }, fullResponse: accumulatedResponse });
@@ -2497,41 +2471,12 @@ ${canvasData.errors || 'No errors'}
                                 }
                                 try {
                                     const parsedChunk = JSON.parse(jsonData);
+                                    const responseError = chatResponseError(parsedChunk);
+                                    if (responseError) throw responseError;
                                     trajectoryCall.chunk(parsedChunk);
 
-                                    // 更全面的安全检查，处理各种可能的响应格式
-                                    let hasContent = false;
-
-                                    // 标准OpenAI格式 (choices[0].delta.content)
-                                    if (parsedChunk.choices && Array.isArray(parsedChunk.choices) && parsedChunk.choices.length > 0) {
-                                        const choice = parsedChunk.choices[0];
-                                        if (choice && choice.delta) {
-                                            if (typeof choice.delta.content === 'string' && choice.delta.content !== '') {
-                                                accumulatedResponse += choice.delta.content;
-                                                hasContent = true;
-                                            }
-                                        }
-                                    }
-
-                                    // 备选格式1 (delta.content)
-                                    if (!hasContent && parsedChunk.delta) {
-                                        if (typeof parsedChunk.delta.content === 'string' && parsedChunk.delta.content !== '') {
-                                            accumulatedResponse += parsedChunk.delta.content;
-                                            hasContent = true;
-                                        }
-                                    }
-
-                                    // 备选格式2 (content)
-                                    if (!hasContent && typeof parsedChunk.content === 'string' && parsedChunk.content !== '') {
-                                        accumulatedResponse += parsedChunk.content;
-                                        hasContent = true;
-                                    }
-
-                                    // 备选格式3 (message.content) - 某些API的格式
-                                    if (!hasContent && parsedChunk.message && typeof parsedChunk.message.content === 'string' && parsedChunk.message.content !== '') {
-                                        accumulatedResponse += parsedChunk.message.content;
-                                        hasContent = true;
-                                    }
+                                    const hasContent = hosted.push(parsedChunk);
+                                    accumulatedResponse = hosted.text;
 
                                     // 总是发送chunk事件，即使没有新内容（保持流的连续性）
                                     if (typeof sendStreamChunkToRenderer === 'function') {
@@ -2544,6 +2489,7 @@ ${canvasData.errors || 'No errors'}
                                         });
                                     }
                                 } catch (e) {
+                                    if (e?.isChatResponseError) throw e;
                                     console.error(`[GroupChat Invite] Failed to parse VCP stream chunk JSON for ${agentName}:`, e, 'Raw data:', jsonData);
                                     // 添加错误chunk发送，保持一致性
                                     if (typeof sendStreamChunkToRenderer === 'function') {
@@ -2552,9 +2498,21 @@ ${canvasData.errors || 'No errors'}
                                 }
                             }
                         }
+                        if (done) {
+                            trajectoryCall.finish();
+                            clearTimeout(activeTimer);
+                            const finalAiResponseEntry = { role: 'assistant', name: agentName, agentId: invitedAgentId, model: modelConfigForAgent.model, modelSource: modelResolution.usingUnifiedModel ? 'group_unified' : 'agent', content: accumulatedResponse, timestamp: Date.now(), id: messageIdForAgentResponse, isGroupMessage: true, groupId, topicId, avatarUrl: agentConfig.avatarUrl, avatarColor: agentConfig.avatarCalculatedColor };
+                            Object.assign(finalAiResponseEntry, hosted.fields());
+                            groupHistory = await persistResponse(groupId, topicId, finalAiResponseEntry);
+                            if (typeof sendStreamChunkToRenderer === 'function') {
+                                sendStreamChunkToRenderer({ type: 'end', messageId: messageIdForAgentResponse, context: { groupId, topicId, agentId: invitedAgentId, agentName, isGroupMessage: true }, fullResponse: accumulatedResponse });
+                            }
+                            break;
+                        }
                     }
                 } catch (streamError) {
                     trajectoryCall.finish({ error: streamError, aborted: streamError?.name === 'AbortError' });
+                    if (streamError?.isChatResponseError) await reader.cancel().catch(() => {});
                     if (isWatchdogAbort(streamError, controller)) {
                         console.warn(`[GroupChat Invite] VCP stream for ${agentName} (msgId: ${messageIdForAgentResponse}) stopped by the idle watchdog.`);
                         const partialContent = withWatchdogNote(accumulatedResponse, GROUP_CHUNK_IDLE_TIMEOUT_MS);
@@ -2568,6 +2526,7 @@ ${canvasData.errors || 'No errors'}
                             agentConfig,
                             modelResolution,
                             model: modelConfigForAgent.model,
+                            ...hosted.fields(partialContent),
                             content: partialContent,
                             interrupted: true,
                             finishReason: 'interrupted'
@@ -2589,6 +2548,7 @@ ${canvasData.errors || 'No errors'}
                             agentConfig,
                             modelResolution,
                             model: modelConfigForAgent.model,
+                            ...hosted.fields(),
                             content: accumulatedResponse,
                             interrupted: true,
                             finishReason: 'interrupted'
@@ -2599,7 +2559,9 @@ ${canvasData.errors || 'No errors'}
                         }
                     } else {
                         console.error(`[GroupChat Invite] VCP stream reading error for ${agentName}:`, streamError);
-                        const errorText = `[System Message] ${agentName} stream processing error (invite): ${streamError.message}`;
+                        const errorText = streamError.isChatResponseError
+                            ? [accumulatedResponse, `[错误] ${streamError.message}`].filter(Boolean).join('\n\n')
+                            : `[System Message] ${agentName} stream processing error (invite): ${streamError.message}`;
                         const streamErrorResponseEntry = buildGroupAssistantHistoryEntry({
                             id: messageIdForAgentResponse,
                             groupId,
@@ -2609,9 +2571,17 @@ ${canvasData.errors || 'No errors'}
                             agentConfig,
                             modelResolution,
                             model: modelConfigForAgent.model,
+                            ...hosted.fields(errorText),
                             content: errorText
                         });
                         groupHistory = await persistResponse(groupId, topicId, streamErrorResponseEntry);
+                        if (streamError.isChatResponseError) {
+                            const failure = { error: streamError.message, status: streamError.status };
+                            if (typeof sendStreamChunkToRenderer === 'function') {
+                                sendStreamChunkToRenderer({ type: 'end', ...failure, fullResponse: errorText, messageId: messageIdForAgentResponse, context: invitedStreamContext });
+                            }
+                            return failure;
+                        }
                         if (typeof sendStreamChunkToRenderer === 'function') {
                             sendStreamChunkToRenderer({ type: 'error', error: `VCP stream reading error (invite): ${streamError.message}`, messageId: messageIdForAgentResponse, context: invitedStreamContext });
                         }
@@ -2623,7 +2593,8 @@ ${canvasData.errors || 'No errors'}
                     console.log(`[GroupChat Invite] Active request controller removed for ${messageIdForAgentResponse}`);
                 }
             }
-            await processStreamForInvitedAgent();
+            const failure = await processStreamForInvitedAgent();
+            if (failure) return { interrupted: false, ...failure };
         } else { // Non-streaming response
             const vcpResponseJson = await response.json();
             trajectoryCall.finish({ response: vcpResponseJson });

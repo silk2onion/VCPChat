@@ -1,3 +1,5 @@
+import { createHostedToolCallCard, renderHostedAssistantSegments } from './hostedToolCallRendering.js';
+import { appendAssistantSegmentText } from '../chat/hostedToolHistory.js';
 import { collectToolBatchRanges } from './toolBatchRegions.js';
 import { createStreamIslandGate } from './streamIslandGate.js';
 import { findExplicitStablePrefix, createStableBoundaryState } from './streamStableBoundary.js';
@@ -426,7 +428,7 @@ function isMessageActive(messageId) {
 function isThinkingPlaceholderText(text) {
     if (typeof text !== 'string') return false;
     const normalized = text.trim();
-    return normalized === '思考中...' || normalized === '思考中' || normalized === 'Thinking...' || normalized === 'thinking...';
+    return normalized === '思考中' || normalized === '思考中' || normalized === 'Thinking...' || normalized === 'thinking...';
 }
 
 /**
@@ -456,9 +458,9 @@ function applyStreamingPreprocessors(text) {
     return contentRuntime.createRenderModel({ content: text, role: 'assistant' }, { mode: PIPELINE_MODES.STREAM_FAST }).text;
 }
 
-function parseStreamTail(text) {
+function parseStreamTail(text, options) {
     if (typeof refs.parseTail === 'function') {
-        return refs.parseTail(text);
+        return refs.parseTail(text, options);
     }
 
     const processedText = applyStreamingPreprocessors(text);
@@ -562,6 +564,7 @@ function createStableBlockRecord(segmentState, start, end, source, html, element
 function resetStableBlockState(segmentState) {
     segmentState.stableRenderedCutoff = 0;
     segmentState.stableBlocks = [];
+    segmentState.mountedBlocksRoot = null;
     segmentState.stableBlockSeq = 0;
 }
 
@@ -591,6 +594,7 @@ function appendStableBlockFragment(stableBlocksRoot, segmentState, sourceText, h
 
     stableBlocksRoot.appendChild(blockEl);
     segmentState.stableBlocks.push(blockRecord);
+    segmentState.mountedBlocksRoot = stableBlocksRoot;
     segmentState.stableRenderedCutoff = blockRecord.end;
 
     if (typeof refs.renderPostProcessedHtml === 'function') {
@@ -653,10 +657,10 @@ function appendNewStableRange(stableBlocksRoot, segmentState, textForRendering, 
 function restoreStableBlocksForRecreatedDom(stableBlocksRoot, segmentState, options = {}) {
     if (!stableBlocksRoot || segmentState.stableBlocks.length === 0) return false;
 
-    const recordsAreMountedHere = segmentState.stableBlocks.every((record) => {
-        return record.element?.isConnected && record.element.parentNode === stableBlocksRoot;
-    });
-    if (recordsAreMountedHere) return false;
+    const records = segmentState.stableBlocks;
+    if (segmentState.mountedBlocksRoot === stableBlocksRoot
+        && stableBlocksRoot.childElementCount === records.length
+        && stableBlocksRoot.lastElementChild === records.at(-1).element) return false;
 
     // 当前 root 属于新视图。先一次性清空，避免历史批量渲染与首个流式帧交错时留下半恢复结构。
     cleanupChatMedia(stableBlocksRoot);
@@ -698,6 +702,7 @@ function restoreStableBlocksForRecreatedDom(stableBlocksRoot, segmentState, opti
         }
     }
 
+    segmentState.mountedBlocksRoot = stableBlocksRoot;
     return true;
 }
 
@@ -761,7 +766,7 @@ function requestStreamDomRecovery(messageId) {
             ...streamMessageModel,
             ...context,
             id: messageId,
-            content: hasVisibleContent ? accumulatedText : (streamMessageModel.content || '思考中...'),
+            content: hasVisibleContent ? accumulatedText : (streamMessageModel.content || '思考中'),
             isThinking: !hasVisibleContent,
             timestamp: streamMessageModel.timestamp || Date.now(),
             streamOperationId: context.streamOperationId || streamMessageModel.streamOperationId || null,
@@ -1026,7 +1031,7 @@ function ensureStreamMessageAtFinalFloor(messageItem) {
 function publishStreamScopedCss(segmentState, scopeId, messageItem) {
     if (!segmentState.scopedCssDirty) return;
     refs.updateStreamScopedCss?.(
-        [...segmentState.stableCssChunks, ...segmentState.tailCssChunks],
+        [...(segmentState.hostedCss || []), ...segmentState.stableCssChunks, ...segmentState.tailCssChunks],
         scopeId, messageItem
     );
     segmentState.scopedCssDirty = false;
@@ -1068,14 +1073,101 @@ function renderStreamFrame(messageId) {
         return;
     }
 
-    const { contentDiv, messageItem } = cachedDom;
+    let { contentDiv, messageItem } = cachedDom;
     ensureStreamMessageAtFinalFloor(messageItem);
     const receivedText = accumulatedStreamText.get(messageId) || "";
     const segmentState = getOrCreateStreamSegmentState(messageId);
+    let frameText = receivedText;
+    let frameOffset = 0;
+    if (segmentState.hostedSegments) {
+        const observedAt = Date.now();
+        if (segmentState.observedMessageItem !== messageItem || segmentState.hostedObservationDirty
+            || observedAt - (segmentState.sourceObservedAt || 0) >= 200) {
+            segmentState.observedMessageItem = messageItem;
+            segmentState.sourceObservedAt = observedAt;
+            segmentState.hostedObservationDirty = false;
+            refs.observeStreamSource?.(receivedText, messageItem, segmentState.hostedSegments);
+        }
+        const messageRoot = contentDiv;
+        if (segmentState.hostedRoot !== contentDiv) {
+            refs.cleanupStreamContent?.(contentDiv);
+            cleanupChatMedia(contentDiv);
+            contentDiv.replaceChildren();
+            segmentState.hostedRoot = contentDiv;
+            segmentState.hostedNodes = [];
+            segmentState.hostedSealedCount = 0;
+            segmentState.hostedSealedChars = 0;
+            segmentState.hostedCss = [];
+        }
+        const settings = refs.globalSettingsRef?.get?.();
+        let toolsChanged = false;
+        let activeTail = null;
+        for (let index = segmentState.hostedSealedCount; index < segmentState.hostedSegments.length; index++) {
+            const segment = segmentState.hostedSegments[index];
+            const previous = segmentState.hostedNodes[index];
+            const source = segment.content ?? segment.tool_calls;
+            const sealed = Boolean(segment.tool_calls || segment.receipt || index < segmentState.hostedSegments.length - 1);
+            
+            const node = previous?.node ?? contentDiv.ownerDocument.createElement('div');
+            if (!previous) contentDiv.append(node);
+            if (!sealed) {
+                activeTail = node;
+                frameOffset = segmentState.hostedSealedChars;
+                frameText = source;
+                segmentState.hostedNodes[index] = { node };
+                break;
+            }
+            segmentState.hostedSealedCount++;
+            segmentState.hostedSealedChars += segment.content?.length || 0;
+            if (segment.tool_calls) {
+                const batch = createHostedToolCallCard(contentDiv.ownerDocument, segment.tool_calls);
+                node.replaceWith(...batch.childNodes);
+                toolsChanged = true;
+            } else {
+                const scoped = refs.processAssistantScopedHtmlContent?.(source, messageItem.id || null, messageItem, {
+                    injectStyles: false, mode: 'stream', cssChunks: segmentState.hostedCss,
+                }) ?? source;
+                const model = streamMessageModels.get(messageId);
+                const html = parseFullStreamContent(scoped, { messageRole: 'assistant', depth: model?.depth || 0 });
+                if (segment.receipt) {
+                    // A sealed receipt never grows. Publish its full result cards next to the FC
+                    // cards so the message-level presenter can group them and mount lazy details.
+                    refs.setContentAndProcessImages(node, html, messageId);
+                    node.replaceWith(...node.childNodes);
+                    toolsChanged = true;
+                } else if (typeof refs.renderPostProcessedHtml === 'function') {
+                    void refs.renderPostProcessedHtml(node, html, {
+                        messageId, settings, runHeavy: false, includeAttachments: false, processScripts: false,
+                    }).catch(error => console.error('[HostedFC] Stream render failed:', error));
+                } else refs.setContentAndProcessImages(node, html, messageId);
+            }
+            segmentState.hostedNodes[index] = { source, node, sealed };
+        }
+        messageItem.classList.add('streaming');
+        messageItem.classList.remove('thinking');
+        if (toolsChanged) refs.presentStreamTools?.(messageRoot);
+        if (!activeTail) return true;
+        contentDiv = activeTail;
+        if (segmentState.activeHostedTail !== activeTail) {
+            segmentState.activeHostedTail = activeTail;
+            clearOwnedTimeout(segmentState.islandGateTimer);
+            segmentState.islandGateTimer = null;
+            segmentState.islandGate = createStreamIslandGate();
+            segmentState.boundaryScanner = createStableBoundaryState();
+            segmentState.sourceEpoch = {};
+            resetStableBlockState(segmentState);
+            segmentState.stableCutoff = 0;
+            segmentState.stableCssChunks = [];
+            segmentState.tailCssChunks = [];
+            segmentState.scopedCssDirty = true;
+            segmentState.openCode = null;
+        }
+    }
     const visibleTextLength = shouldEnableSmoothStreaming()
-        ? Math.min(receivedText.length, Math.max(0, segmentState.visibleTextLength))
-        : receivedText.length;
-    let textForRendering = receivedText.slice(0, visibleTextLength);
+        ? Math.max(0, segmentState.visibleTextLength - frameOffset)
+        : frameText.length;
+    let textForRendering = frameText.slice(0, visibleTextLength);
+    if (segmentState.hostedSegments && !textForRendering.trim()) return true;
     const gate = segmentState.islandGate.update(textForRendering, {
         epoch: segmentState.sourceEpoch,
         owner: contentDiv,
@@ -1156,8 +1248,8 @@ function renderStreamFrame(messageId) {
 
     // 工程话题观察独立于 CSS 提取，普通 HTML 不再触发全量保护/AST 扫描。
     const observationNow = Date.now();
-    if (segmentState.observedMessageItem !== messageItem
-        || observationNow - (segmentState.sourceObservedAt || 0) >= 200) {
+    if (!segmentState.hostedSegments && (segmentState.observedMessageItem !== messageItem
+        || observationNow - (segmentState.sourceObservedAt || 0) >= 200)) {
         segmentState.observedMessageItem = messageItem;
         segmentState.sourceObservedAt = observationNow;
         refs.observeStreamSource?.(textForRendering, messageItem);
@@ -1217,9 +1309,42 @@ function renderStreamFrame(messageId) {
         segmentState.scopedCssDirty = true;
     }
     publishStreamScopedCss(segmentState, streamRenderOptions.scopeId, messageItem);
-    const rawHtml = prepareChatMediaHtml(parseStreamTail(renderTailText), ownerDocument());
+    let openCode = null;
+    let patched = false;
+    const previous = segmentState.openCode;
+    const parsed = parseStreamTail(renderTailText, {
+        patchOpenCode(source, language) {
+            openCode = { source, language, root: tailRoot, cutoff: segmentState.stableCutoff, epoch: segmentState.sourceEpoch };
+            if (!previous || previous.root !== tailRoot || previous.language !== language
+                || previous.cutoff !== openCode.cutoff || previous.epoch !== openCode.epoch
+                || !previous.code || previous.code.parentElement?.parentElement !== tailRoot
+                || previous.code.lastElementChild !== previous.last || !previous.last
+                || !source.startsWith(previous.source)) return false;
+            const delta = source.slice(previous.source.length);
+            if (source.includes('\u0000')) return false;
+            const parts = delta.split('\n');
+            let line = previous.last;
+            let index = Number(line.dataset.vcpStreamCodeLine);
+            const oldTail = previous.source.slice(previous.source.lastIndexOf('\n') + 1);
+            line.textContent = oldTail + parts[0] || '\u200b';
+            const fragment = tailRoot.ownerDocument.createDocumentFragment();
+            for (let i = 1; i < parts.length; i++) {
+                line.dataset.vcpStreamCodeCompleted = 'true';
+                line = tailRoot.ownerDocument.createElement('span');
+                line.className = 'vcp-stream-code-line';
+                line.dataset.vcpKey = `stream-code-line-${++index}`;
+                line.dataset.vcpStreamCodeLine = String(index);
+                line.textContent = parts[i] || '\u200b';
+                fragment.appendChild(line);
+            }
+            previous.code.appendChild(fragment);
+            patched = true;
+            return true;
+        },
+    });
+    const rawHtml = patched ? null : prepareChatMediaHtml(parsed, ownerDocument());
 
-    if (refs.morphdom) {
+    if (!patched && refs.morphdom) {
         try {
             refs.morphdom(tailRoot, `<div>${rawHtml}</div>`, {
                 childrenOnly: true,
@@ -1371,13 +1496,17 @@ function renderStreamFrame(messageId) {
             tailRoot.innerHTML = rawHtml;
             console.debug('[StreamManager] morphdom rejected a stream frame; replaced the sealed tail directly.', error);
         }
-    } else {
+    } else if (!patched) {
         cleanupChatMedia(tailRoot);
         tailRoot.innerHTML = rawHtml;
     }
 
-    // stable block 在追加/恢复后的重后处理中已处理图片；每帧只扫描会变化的 tail。
-    processStreamTailImages(tailRoot);
+    if (openCode) {
+        openCode.code = patched ? previous.code : tailRoot.querySelector(':scope > pre.vcp-stream-code-block > code.vcp-stream-code-lines');
+        openCode.last = openCode.code?.lastElementChild;
+    }
+    segmentState.openCode = openCode;
+    if (!patched) processStreamTailImages(tailRoot);
     decorateStreamingCodeLines(tailRoot);
     segmentState.lastTailText = tailText;
     segmentState.lastRenderedTailText = tailText;
@@ -1572,14 +1701,20 @@ async function startStreamingMessage(message, passedMessageItem = null) {
         if (!messageItem) {
             const placeholderMessage = {
                 ...message,
-                content: message.content || '思考中...', // Show thinking text initially
+                content: message.content || '思考中', // Show thinking text initially
                 isThinking: true, // Mark as thinking
                 timestamp: message.timestamp || Date.now(),
                 isGroupMessage: message.isGroupMessage || false
             };
-            messageItem = refs.chatDomRenderer
-                ? await refs.chatDomRenderer.renderMessage(placeholderMessage, false)
-                : refs.renderMessage(placeholderMessage, false);
+            try {
+                messageItem = await (refs.chatDomRenderer
+                    ? refs.chatDomRenderer.renderMessage(placeholderMessage, false)
+                    : refs.renderMessage(placeholderMessage, false));
+            } catch (error) {
+                if (stillOwnsOperation()) discardStreamingMessage(messageId);
+                console.error(`[StreamManager] Placeholder render failed for ${messageId}:`, error);
+                return null;
+            }
             if (!stillOwnsOperation()) return null;
             if (!messageItem) {
                 console.error(`[StreamManager] Failed to render message item for ${message.id}`);
@@ -1610,7 +1745,7 @@ async function startStreamingMessage(message, passedMessageItem = null) {
     const shouldSkipGroupThinkingSeed = context.isGroupMessage === true && message.isThinking === true;
     const newText = shouldSkipGroupThinkingSeed ? '' : (message.content || '');
     const shouldOverwrite = !existingText
-        || existingText === '思考中...'
+        || existingText === '思考中'
         || newText.length > existingText.length;
 
     const initialSegmentState = getOrCreateStreamSegmentState(messageId);
@@ -1645,7 +1780,7 @@ async function startStreamingMessage(message, passedMessageItem = null) {
     messageInitializationWaiters.delete(messageId);
     initializationWaiters.forEach(resolve => resolve(true));
 
-    if (shouldProjectToDom) {
+    if (shouldProjectToDom && isMessageForCurrentView(context)) {
         // 如果从思考转为非思考，立即触发一次渲染以清理占位符
         if (!message.isThinking && isCurrentlyThinking) {
             renderStreamFrame(messageId);
@@ -1665,7 +1800,8 @@ function startGlobalRenderLoop() {
     if (globalRenderLoopRunning) return;
 
     globalRenderLoopRunning = true;
-    lastFrameTime = 0; // 重置时间戳
+    // Keep the last paint timestamp across short parks: frequent wakeups
+    // still share one FPS budget, while a long tool wait renders immediately.
 
     const scheduleNextRenderLoopFrame = () => {
         globalRenderLoopFrameHandle = scheduleAnimationFrame((timestamp) => {
@@ -1685,10 +1821,8 @@ function startGlobalRenderLoop() {
         if (!currentTime) { // Fallback for browsers that don't pass currentTime
             currentTime = performance.now();
         }
-        if (!lastFrameTime) {
-            lastFrameTime = currentTime;
-        }
-        const elapsed = currentTime - lastFrameTime;
+        // Only the very first paint has no preceding frame to throttle against.
+        const elapsed = lastFrameTime ? currentTime - lastFrameTime : FRAME_INTERVAL;
         if (elapsed < FRAME_INTERVAL) {
             scheduleNextRenderLoopFrame();
             return;
@@ -1702,30 +1836,25 @@ function startGlobalRenderLoop() {
                 streamingTimers.delete(messageId);
                 continue;
             }
-            processAndRenderSmoothChunk(messageId);
-
-            const currentQueue = streamingChunkQueues.get(messageId);
-            const hasDirectWork = pendingDirectRenderMessages.has(messageId);
-            const stillTracked = messageInitializationStatus.has(messageId);
-            if (
-                ((!currentQueue || currentQueue.length === 0) && messageIsFinalized(messageId))
-                || (!stillTracked && !hasDirectWork && (!currentQueue || currentQueue.length === 0))
-            ) {
+            try {
+                processAndRenderSmoothChunk(messageId);
+            } catch (error) {
+                // Pause this writer until new input. Do not spin on a bad frame
+                // or block unrelated streams; terminal still has the full text.
                 streamingTimers.delete(messageId);
+                console.error(`[StreamManager] Failed to render frame for ${messageId}:`, error);
+                continue;
+            }
 
-                const storedContext = messageContextMap.get(messageId);
-                const isForCurrentView = viewContextCache.get(messageId) ?? isMessageForCurrentView(storedContext);
-
-                if (isForCurrentView) {
-                    const finalMessageItem = getCachedMessageDom(messageId)?.messageItem;
-                    if (finalMessageItem) finalMessageItem.classList.remove('streaming');
-                }
-
-                streamingChunkQueues.delete(messageId);
+            if (!streamingChunkQueues.get(messageId)?.length && !pendingDirectRenderMessages.has(messageId)) {
+                // A tool wait is idle, not terminal. Preserve the empty smooth
+                // queue, operation identity, DOM and visible prefix for wakeup.
+                streamingTimers.delete(messageId);
             }
         }
 
-        scheduleNextRenderLoopFrame();
+        if (streamingTimers.size) scheduleNextRenderLoopFrame();
+        else globalRenderLoopRunning = false;
     }
 
     scheduleNextRenderLoopFrame();
@@ -1888,6 +2017,19 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
 
     const activeContext = messageContextMap.get(messageId);
     if (streamOperationId && activeContext?.streamOperationId && activeContext.streamOperationId !== streamOperationId) return false;
+    const hostedCalls = chunkData?.vcpHostedToolCalls;
+    if (Array.isArray(hostedCalls) && hostedCalls.length) {
+        const state = getOrCreateStreamSegmentState(messageId);
+        const text = accumulatedStreamText.get(messageId);
+        state.hostedSegments ??= text ? [{ content: text }] : [];
+        state.hostedSegments.push({ tool_calls: hostedCalls });
+        state.hostedObservationDirty = true;
+        const queue = streamingChunkQueues.get(messageId);
+        if (queue) queue.length = 0;
+        state.queuedChars = 0;
+        renderChunkDirectlyToDOM(messageId);
+        return;
+    }
     // Extract text from chunk
     // 如果检测到 JSON 解析错误，直接过滤掉，不显示给用户
     if (chunkData?.error === 'json_parse_error') {
@@ -1911,6 +2053,30 @@ function appendStreamChunk(messageId, chunkData, context, streamOperationId = nu
     let currentAccumulated = accumulatedStreamText.get(messageId) || "";
     currentAccumulated += textToAppend; // 保留完整文本用于最终渲染
     accumulatedStreamText.set(messageId, currentAccumulated);
+    const hostedState = streamSegmentStates.get(messageId);
+    if (hostedState?.hostedSegments) {
+        hostedState.hostedSegments = appendAssistantSegmentText(hostedState.hostedSegments, textToAppend);
+        // A single network chunk can close a receipt AND begin ordinary prose.
+        // Catch up only through the atomic boundary, then enqueue the remainder.
+        const tail = hostedState.hostedSegments.at(-1);
+        const queue = streamingChunkQueues.get(messageId);
+        if (queue && tail.receipt) {
+            flushSmoothQueueForBurst(messageId, queue);
+            hostedState.toolResultDepth = 0;
+            hostedState.toolResultScannedTo = currentAccumulated.length;
+            renderChunkDirectlyToDOM(messageId);
+            return;
+        }
+        if (queue && hostedState.hostedSegments.at(-2)?.receipt && tail.content.length < textToAppend.length) {
+            queue.length = 0;
+            hostedState.queuedChars = 0;
+            hostedState.visibleTextLength = currentAccumulated.length - tail.content.length;
+            hostedState.toolResultDepth = 0;
+            hostedState.toolResultScannedTo = hostedState.visibleTextLength;
+            pendingDirectRenderMessages.add(messageId);
+            textToAppend = tail.content;
+        }
+    }
 
     // Update context if provided
     if (context) {
@@ -2030,11 +2196,12 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
 
     // 终态 payload 是生产端给出的规范完整响应；有可用 payload 时不再按长度猜测权威来源。
     // payload 缺失时才回退到渲染端累计文本。
-    let finalFullText = payloadResponseIsUsable
+    const assistantSegments = finalPayload?.assistantSegments;
+    let finalFullText = Array.isArray(assistantSegments) || payloadResponseIsUsable
         ? payloadFullResponse
         : (streamedTextIsUsable ? accumulatedText : "");
 
-    if (!finalFullText || isThinkingPlaceholderText(finalFullText)) {
+    if (!Array.isArray(assistantSegments) && (!finalFullText || isThinkingPlaceholderText(finalFullText))) {
         if (payloadError) {
             finalFullText = `[系统错误] ${payloadError}`;
         } else {
@@ -2047,7 +2214,9 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
             messageId,
             context: storedContext,
             content: finalFullText,
+            assistantSegments,
             finishReason,
+            usage: finalPayload?.usage,
             visible: isForCurrentView,
         });
     } catch (error) {
@@ -2111,24 +2280,24 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
             if (contentDiv) {
                 // Replacement owns cleanup, including island-instance preservation.
 
-                const preparedFinal = typeof refs.prepareFinalTextForRender === 'function'
-                    ? refs.prepareFinalTextForRender(messageId, finalFullText, message.role || 'assistant', historyForThisMessage)
-                    : { text: finalFullText, role: message.role || 'assistant', depth: 0 };
-                const islandFinalText = preparedFinal.role === 'assistant'
-                    ? (refs.prepareAnimationIslands?.(preparedFinal.text, messageItem, { terminal: true }) ?? preparedFinal.text)
-                    : preparedFinal.text;
-                const finalRenderText = preparedFinal.role === 'assistant'
-                    && typeof refs.processAssistantScopedHtmlContent === 'function'
-                    ? refs.processAssistantScopedHtmlContent(
-                        islandFinalText,
-                        messageItem.id || null,
-                        messageItem
-                    )
-                    : islandFinalText;
-                const rawHtml = parseFullStreamContent(finalRenderText, {
-                    messageRole: preparedFinal.role,
-                    depth: preparedFinal.depth
-                });
+                const renderText = source => {
+                    const prepared = refs.prepareFinalTextForRender?.(messageId, source, message.role || 'assistant', historyForThisMessage)
+                        ?? { text: source, role: message.role || 'assistant', depth: 0 };
+                    let text = prepared.text;
+                    if (prepared.role === 'assistant') {
+                        text = refs.prepareAnimationIslands?.(text, messageItem, { terminal: true }) ?? text;
+                        text = refs.processAssistantScopedHtmlContent?.(text, messageItem.id || null, messageItem, { observeProjectForge: !Array.isArray(assistantSegments) }) ?? text;
+                    }
+                    return parseFullStreamContent(text, { messageRole: prepared.role, depth: prepared.depth });
+                };
+                if (Array.isArray(assistantSegments)) refs.observeStreamSource?.(finalFullText, messageItem, assistantSegments);
+                const rawHtml = Array.isArray(assistantSegments)
+                    ? renderHostedAssistantSegments(assistantSegments, renderText, contentDiv.ownerDocument)
+                    : renderText(finalFullText);
+
+                if ((message?.role || 'assistant') === 'assistant') {
+                    messageItem.dataset.vcpTerminalPersisting = 'true';
+                }
 
                 if (typeof refs.renderPostProcessedHtml === 'function') {
                     await refs.renderPostProcessedHtml(contentDiv, rawHtml, {
@@ -2136,7 +2305,8 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                         message,
                         settings: refs.globalSettingsRef?.get?.(),
                         runHeavy: true,
-                        includeAttachments: true
+                        includeAttachments: true,
+                        allowAutoMermaidRepair: (message?.role || 'assistant') === 'assistant'
                     });
                 } else {
                     // Perform the final, high-quality render using the original global refresh method.
@@ -2147,7 +2317,10 @@ async function projectStreamTerminalInternal(messageId, finishReason, context, f
                     refs.processRenderedContent(contentDiv);
 
                     if (typeof refs.renderMermaidDiagrams === 'function') {
-                        await refs.renderMermaidDiagrams(contentDiv);
+                        await refs.renderMermaidDiagrams(contentDiv, {
+                            messageId,
+                            allowAutoMermaidRepair: (message?.role || 'assistant') === 'assistant'
+                        });
                     }
 
                     // Step 2: Defer TreeWalker-based highlighters to ensure DOM is stable
@@ -2354,17 +2527,27 @@ function snapshotConversation(identity) {
 async function reconcileConversation(identity) {
     if (disposed) return Object.freeze([]);
     const snapshots = snapshotConversation(identity);
-    for (const snapshot of snapshots) {
-        const context = messageContextMap.get(snapshot.messageId) || snapshot.context;
-        viewContextCache.set(snapshot.messageId, isMessageForCurrentView(context));
-        await startStreamingMessage({
-            ...snapshot.message, ...context,
-            content: snapshot.accumulatedText,
-            isThinking: snapshot.accumulatedText.trim() === '',
-        });
-        if (isMessageForCurrentView(context)) {
-            renderStreamFrame(snapshot.messageId);
+    // Capture object identities before yielding, including legacy producers
+    // without operation IDs. Reconciliation is a reader, never an admission.
+    const owners = snapshots.map(({ messageId }) => messageContextMap.get(messageId));
+    for (const [index, { messageId }] of snapshots.entries()) {
+        const context = owners[index];
+        const current = () => !disposed && context && messageContextMap.get(messageId) === context
+            && isMessageActive(messageId) && !terminalProjectingMessages.has(String(messageId))
+            && isMessageForCurrentView(context);
+        if (!current()) continue;
+        if (messageInitializationStatus.get(messageId) === 'pending') {
+            await new Promise(resolve => {
+                const waiters = messageInitializationWaiters.get(messageId) || [];
+                waiters.push(resolve);
+                messageInitializationWaiters.set(messageId, waiters);
+            });
+            if (!current()) continue;
         }
+        refs.transientStreamHistory.restoreVisible?.(messageId, accumulatedStreamText.get(messageId) || '');
+        viewContextCache.set(messageId, true);
+        if (getCachedMessageDom(messageId)) renderStreamFrame(messageId);
+        else await requestStreamDomRecovery(messageId); // recovery owns its first frame
     }
     return snapshots;
 }

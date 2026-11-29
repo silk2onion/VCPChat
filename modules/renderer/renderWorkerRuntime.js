@@ -1,7 +1,7 @@
 import '../../Flowlockmodules/flowlock-protocol.js';
 import { Marked } from '../../node_modules/marked/lib/marked.esm.js';
 import { applyMarkdownPolicy } from './markdownPolicy.js';
-import { createRenderTemplateCompiler } from './renderTemplateCompiler.js';
+import { createRenderTemplateCompiler, extractTopicRiverQuote, renderTopicRiverQuote } from './renderTemplateCompiler.js';
 import { createContentProcessor } from './contentProcessor.js';
 import { createEmoticonUrlFixer } from './emoticonUrlFixer.js';
 import { splitToolBatchDomains } from './toolBatchDomains.js';
@@ -33,18 +33,34 @@ export async function compileRenderJob(job) {
                     (_match, before, url, after) => `<img${before}src="${fixer.fixEmoticonUrl(url)}"${after}>`);
         },
     });
-    let ordinal = 0;
-    const domains = splitToolBatchDomains(job.text);
-    const parts = domains.map(domain => {
-        const html = compiler.renderMarkdownToHtmlUncached(domain.source, {
-            settings: job.settings, messageRole: job.role, depth: job.depth,
-            batchDomain: true, resultOrdinal: ordinal,
+    function compileText(text) {
+        let ordinal = 0;
+        const quote = (job.role || 'assistant') === 'assistant' ? extractTopicRiverQuote(text) : null;
+        const domains = splitToolBatchDomains(quote?.source ?? text);
+        const parts = domains.map(domain => {
+            const html = compiler.renderMarkdownToHtmlUncached(domain.source, {
+                settings: job.settings, messageRole: job.role, depth: job.depth,
+                batchDomain: true, resultOrdinal: ordinal,
+            });
+            ordinal += collectClosedToolResultRanges(domain.source).length;
+            return html;
         });
-        ordinal += collectClosedToolResultRanges(domain.source).length;
-        return html;
-    });
+        if (quote) parts.push(renderTopicRiverQuote(quote.rows));
+        return { parts, isolatedDomains: parts.length > 1, quote };
+    }
+    if (job.hosted) {
+        // The same bounded text payload carries only prepared prose/receipt slots.
+        // Null slots represent host-owned FC cards; tool arguments stay on the host.
+        const slots = JSON.parse(job.text).map(text => {
+            if (text === null) return null;
+            const { parts, isolatedDomains } = compileText(text);
+            return { parts, isolatedDomains };
+        });
+        return { slots, tools };
+    }
+    const { parts, isolatedDomains, quote } = compileText(job.text);
     let estimatedHeight = null;
-    if (job.measure && !/[<`~$\\]|!\[|\[\[|<<<|\|/.test(job.text)) {
+    if (!quote && job.measure && !/[<`~$\\]|!\[|\[\[|<<<|\|/.test(job.text)) {
         try {
             const { font, width, lineHeight } = job.measure;
             if (width > 0 && lineHeight > 0) {
@@ -53,5 +69,5 @@ export async function compileRenderJob(job) {
         } catch { /* OffscreenCanvas/fonts are optional; never an exact DOM height. */ }
         finally { clearCache(); }
     }
-    return { parts, tools, isolatedDomains: domains.length > 1, estimatedHeight };
+    return { parts, tools, isolatedDomains, estimatedHeight };
 }

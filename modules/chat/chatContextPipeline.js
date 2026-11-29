@@ -1,6 +1,7 @@
 import '../tavernRulesEngine.js';
 import { stripHiddenToolResults } from '../renderer/toolResultRegions.js';
 import { effectiveContextHistory, isContextCheckpoint } from './contextCompactionState.js';
+import { expandHostedHistoryMessage } from './hostedToolHistory.js';
 
 function requireDependency(value, name) {
     if (!value) throw new Error(`SingleChatRequestOrchestrator requires ${name}`);
@@ -182,7 +183,34 @@ async function readAttachmentFrames(electronAPI, attachment, data) {
     }
 }
 
-async function buildDefaultMessageContent({ message, electronAPI }) {
+// The draft optimizer gets readable content, not the paths or tool hints used by chat Agents.
+export async function buildDraftAttachmentParts(attachments, electronAPI, signal) {
+    const parts = [];
+    for (const attachment of attachments) {
+        signal.throwIfAborted();
+        const data = getAttachmentData(attachment);
+        const type = getAttachmentType(attachment, data);
+        if (/^(audio|video)\//.test(type)) continue;
+        const text = (await refreshLiveReferenceText(electronAPI, attachment, data)) ?? data.extractedText;
+        signal.throwIfAborted();
+        const payload = await readAttachmentFrames(electronAPI, attachment, data);
+        signal.throwIfAborted();
+        const frames = payload?.type.startsWith('image/') ? payload.frames : [];
+        const name = data.name || attachment.originalName || attachment.file?.name || '未知文件';
+        parts.push({ type: 'text', text: JSON.stringify({
+            attachment: name,
+            ...(typeof text === 'string' && text ? { text } : {}),
+            ...(frames.length ? { images: frames.length } : {}),
+            ...(!text && !frames.length ? { status: '无可读取内容' } : {}),
+        }) });
+        for (const frame of frames) {
+            parts.push({ type: 'image_url', image_url: { url: `data:${payload.type};base64,${frame}` } });
+        }
+    }
+    return parts;
+}
+
+async function buildDefaultMessageContent({ message, electronAPI, includeAttachmentFrames = true }) {
     const originalParts = normalizeContentParts(message?.content);
     let text = stripHiddenToolResults(originalParts.filter(part => part?.type === 'text').map(part => normalizeText(part.text)).join('\n'));
     const attachments = Array.isArray(message?.attachments) ? message.attachments : [];
@@ -192,6 +220,7 @@ async function buildDefaultMessageContent({ message, electronAPI }) {
         const data = getAttachmentData(attachment);
         const liveText = await refreshLiveReferenceText(electronAPI, attachment, data);
         text = appendAttachmentContext(text, attachment, data, liveText);
+        if (!includeAttachmentFrames) continue;
         const framePayload = await readAttachmentFrames(electronAPI, attachment, data);
         if (!framePayload) continue;
 
@@ -315,6 +344,22 @@ async function expandWorkspacePlaceholdersInPrompt(electronAPI, text, snapshot =
     return text;
 }
 
+export function normalizeAgentContextWindowSize(value) {
+    if (value === null || value === undefined || value === '') return null;
+    if (typeof value !== 'number' && typeof value !== 'string') return null;
+    const size = Number(value);
+    return Number.isInteger(size) && size >= 1 && size <= 10000 ? size : null;
+}
+
+function selectAgentContextHistory(history, agentConfig) {
+    const size = normalizeAgentContextWindowSize(agentConfig.contextMessageWindowSize);
+    if (size === null || history.length <= size) return history;
+    let start = history.length - size;
+    // A tool-result suffix cannot be sent without the assistant call that precedes it.
+    while (start < history.length && (history[start].role === 'tool' || history[start].tool_call_id)) start++;
+    return history.slice(start);
+}
+
 // The entry point is intentionally mode-independent: intent chooses history, not prompt bytes.
 async function assembleRequestMessages({
     electronAPI, tavernEngine = null, agentConfig = {}, history,
@@ -327,10 +372,11 @@ async function assembleRequestMessages({
     requireDependency(electronAPI, 'electronAPI');
     if (!Array.isArray(history)) throw new TypeError('Single chat history must be an array');
     if (!context.agentId) throw new Error('Context assembly requires agentId');
-    if (temporaryPrompt && temporaryPrompt.trim()) {
-        currentUserMessage = { role: 'user', content: temporaryPrompt };
-        history = [...history, currentUserMessage];
-    }
+    const retainedHistory = selectAgentContextHistory(effectiveContextHistory(history), agentConfig);
+    const hasTemporaryPrompt = Boolean(temporaryPrompt?.trim());
+    if (hasTemporaryPrompt) currentUserMessage = { role: 'user', content: temporaryPrompt };
+    const outboundHistory = retainedHistory.flatMap(expandHostedHistoryMessage);
+    const effectiveHistory = hasTemporaryPrompt ? [...outboundHistory, currentUserMessage] : outboundHistory;
         let snapshot = conversationSnapshot;
         if (snapshot === undefined && typeof electronAPI.resolveConversationContext === 'function') {
             snapshot = await electronAPI.resolveConversationContext({ type: 'agent', id: context.agentId });
@@ -344,7 +390,6 @@ async function assembleRequestMessages({
             ? tavernRules
             : snapshot ? (Array.isArray(snapshot.rules) ? snapshot.rules : []) : await loadTavernRules(electronAPI);
         const contentBuilder = buildMessageContent || buildDefaultMessageContent;
-        const effectiveHistory = effectiveContextHistory(history);
         const messages = [];
 
         for (let index = 0; index < effectiveHistory.length; index += 1) {
@@ -382,7 +427,8 @@ async function assembleRequestMessages({
 
             messages.push(attachTimestampMetadata({
                 role: historyMessage.role,
-                content,
+                content: historyMessage.role === 'assistant' && historyMessage.tool_calls?.length
+                    && content.every(part => part.type === 'text' && !part.text?.trim()) ? null : content,
                 ...(isContextCheckpoint(historyMessage) ? { __vcpContextCheckpoint: true } : {}),
                 ...(historyMessage.name ? { name: historyMessage.name } : {}),
                 ...(historyMessage.tool_calls ? { tool_calls: historyMessage.tool_calls } : {}),
@@ -413,7 +459,7 @@ async function assembleRequestMessages({
         }
 
         const messagesForVCP = applyContextRules(messages, rules, engine);
-        return { messagesForVCP, conversationSnapshot: snapshot };
+        return { messagesForVCP, conversationSnapshot: snapshot, retainedHistory };
 }
 
 function buildConversationSystemPrefix(agentConfig, topicId) {
